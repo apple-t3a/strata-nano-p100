@@ -36,6 +36,10 @@ The reusable lessons are distilled in [P100-PLAYBOOK.md](P100-PLAYBOOK.md): link
 
 More: [REPRODUCING.md](REPRODUCING.md) (setup and benchmark procedure), [FAILURES.md](FAILURES.md) (approaches that were measured and rejected), [README.ja.md](README.ja.md) (Japanese).
 
+## Engine source
+
+The code is in [engine/](engine/): a patch against upstream Strata (base commit `781d7d5`) plus the new Nano/sm_60 source files. See [engine/README.md](engine/README.md) for how to apply it.
+
 ## Notes and limits
 
 - Decode only so far: long-prompt prefill has not been benchmarked yet (the 32-token-prompt figures above are fixed-cost dominated).

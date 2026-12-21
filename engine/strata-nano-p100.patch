@@ -1,0 +1,2846 @@
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index ec7cedd..a6eddd1 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -16,12 +16,22 @@
+ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++set(FNX_MODEL "fnx" CACHE STRING "split geometry: fnx, qwen4 or nano (the last two are experimental ports)")
++set_property(CACHE FNX_MODEL PROPERTY STRINGS fnx qwen4 nano)
++set(_sp_model_def "")
++if(FNX_MODEL STREQUAL "qwen4")
++  set(_sp_model_def FNX_QWEN4=1)
++elseif(FNX_MODEL STREQUAL "nano")
++  set(_sp_model_def FNX_NANO=1)
++elseif(NOT FNX_MODEL STREQUAL "fnx")
++  message(FATAL_ERROR "FNX_MODEL: fnx, qwen4 or nano, not ${FNX_MODEL}")
++endif()
+ 
+ set(_fnx_hip OFF)
+ if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
+   set(_fnx_hip ON)
+ endif()
+-if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR WIN32 OR APPLE))
++if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR APPLE OR (WIN32 AND NOT FNX_MODEL STREQUAL "qwen4" AND NOT FNX_MODEL STREQUAL "nano")))
+   message(STATUS "STRATA_BUILD_SPLIT: needs a Linux CUDA or Linux/Windows HIP build, skipped")
+   return()
+ endif()
+@@ -77,6 +87,9 @@ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
+ set(_sp_engine
+     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
+     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
++if(FNX_MODEL STREQUAL "nano")
++  list(APPEND _sp_engine ${_sp}/src/nano_trunk.cu)   # FNX_NANO's plain trunk (phase 7)
++endif()
+ if(_fnx_hip)
+   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
+ endif()
+@@ -105,7 +118,9 @@ endforeach()
+ # the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
+ # must be configured with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared (the engine links the shared runtime so the no-peer check can read its symbols)
+ set(_sp_df2 OFF)
+-if(TARGET strata_kernels AND TARGET strata_core)
++if(TARGET strata_kernels AND TARGET strata_core AND NOT FNX_MODEL STREQUAL "qwen4" AND NOT FNX_MODEL STREQUAL "nano")
++  # The main-tree DFlash2 bridge is compiled for Flash-Next geometry; the Qwen4 and Nano
++  # experimental processes run without a drafter until their MTP layouts are ported.
+   add_library(strata_split_df2 STATIC ${CMAKE_SOURCE_DIR}/src/core/dflash2.cpp ${_sp}/src/df2_bridge.cpp)
+   target_compile_definitions(strata_split_df2 PRIVATE STRATA_DF2_NO_BIND=1)
+   target_include_directories(strata_split_df2 PRIVATE ${_sp}/src)
+@@ -114,15 +129,20 @@ if(TARGET strata_kernels AND TARGET strata_core)
+ endif()
+ 
+ foreach(_n ${STRATA_SPLIT_CARDS})
+-  if(NOT _n MATCHES "^[234]$")
++  if(NOT _n MATCHES "^[1234]$")
+     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
+   endif()
+   set(_t strata-split-${_n})
++  if(FNX_MODEL STREQUAL "qwen4")
++    set(_t strata-split-qwen4-${_n})
++  elseif(FNX_MODEL STREQUAL "nano")
++    set(_t strata-split-nano-${_n})
++  endif()
+   add_executable(${_t} ${_sp_engine} ${_sp_kparts})
+   if(_fnx_hip)
+     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
+     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1
++    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def} FNX_HOSTRING=1 FNX_HIP=1
+                                FNX_DIR="${_sp}")
+     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+     target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+@@ -136,7 +156,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+     continue()
+   endif()
+   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
++  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+@@ -162,7 +182,7 @@ if(_fnx_hip)
+   add_executable(${_t} EXCLUDE_FROM_ALL ${_sp}/tools/selftest_main.cpp ${_sp}/src/selftest.cu ${_sp}/src/moe_mma.cu ${_sp_kparts})
+   set_source_files_properties(${_sp}/tools/selftest_main.cpp ${_sp}/src/selftest.cu ${_sp}/src/moe_mma.cu PROPERTIES LANGUAGE HIP)
+   target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${_sp_quant})
+-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_nst} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1
++  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_nst} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def} FNX_HOSTRING=1 FNX_HIP=1
+                              FNX_DIR="${_sp}")
+   target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+   target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+@@ -172,10 +192,26 @@ endif()
+ # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
+ if(STRATA_BUILD_TESTS)
+   list(GET STRATA_SPLIT_CARDS 0 _n0)
++  if(FNX_MODEL STREQUAL "qwen4")
++    add_executable(split_qwen4_tensor_test ${_sp}/tools/qwen4_tensor_test.cpp ${_sp}/src/gguf.cpp)
++    target_include_directories(split_qwen4_tensor_test PRIVATE ${_sp}/src)
++    target_compile_definitions(split_qwen4_tensor_test PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_QWEN4=1)
++    target_compile_features(split_qwen4_tensor_test PRIVATE cxx_std_17)
++    target_link_libraries(split_qwen4_tensor_test PRIVATE Threads::Threads)
++    add_test(NAME split_qwen4_tensor_test COMMAND split_qwen4_tensor_test)
++  endif()
++  if(FNX_MODEL STREQUAL "nano")
++    add_executable(split_nano_tensor_test ${_sp}/tools/nano_tensor_test.cpp ${_sp}/src/gguf.cpp)
++    target_include_directories(split_nano_tensor_test PRIVATE ${_sp}/src)
++    target_compile_definitions(split_nano_tensor_test PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_NANO=1)
++    target_compile_features(split_nano_tensor_test PRIVATE cxx_std_17)
++    target_link_libraries(split_nano_tensor_test PRIVATE Threads::Threads)
++    add_test(NAME split_nano_tensor_test COMMAND split_nano_tensor_test)
++  endif()
+   foreach(_tt expert_residency_test batch_plan_test pf_ring_plan_test pf_pick_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test memlock_test)
+     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
+     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
+-    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
++    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0 ${_sp_model_def})
+     target_compile_features(split_${_tt} PRIVATE cxx_std_17)
+     set_target_properties(split_${_tt} PROPERTIES CUDA_ARCHITECTURES OFF)
+     find_package(Threads REQUIRED)
+@@ -185,7 +221,7 @@ if(STRATA_BUILD_TESTS)
+   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
+   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
+   target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)
+-  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
++  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0 ${_sp_model_def})
+   target_compile_features(split_convert_dump PRIVATE cxx_std_17)
+   set_target_properties(split_convert_dump PROPERTIES CUDA_ARCHITECTURES OFF)
+   target_link_libraries(split_convert_dump PRIVATE Threads::Threads)
+@@ -193,7 +229,7 @@ if(STRATA_BUILD_TESTS)
+   if(NOT _fnx_hip)
+     add_executable(split_moe_tile_test ${_sp}/tools/moe_tile_test.cu ${_sp}/src/gguf.cpp)
+     target_include_directories(split_moe_tile_test PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(split_moe_tile_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0)
++    target_compile_definitions(split_moe_tile_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def})
+     target_compile_options(split_moe_tile_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+     set_target_properties(split_moe_tile_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
+     target_link_libraries(split_moe_tile_test PRIVATE Threads::Threads)
+@@ -203,7 +239,7 @@ if(STRATA_BUILD_TESTS)
+   if(NOT _fnx_hip)
+     add_executable(split_qdot_golden ${_sp}/tools/qdot_golden.cu)
+     target_include_directories(split_qdot_golden PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(split_qdot_golden PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0)
++    target_compile_definitions(split_qdot_golden PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def})
+     target_compile_options(split_qdot_golden PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+     set_target_properties(split_qdot_golden PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
+     add_test(NAME split_qdot_golden COMMAND split_qdot_golden ${_sp}/tools/qdot_golden.txt)
+@@ -213,10 +249,48 @@ if(STRATA_BUILD_TESTS)
+   if(NOT _fnx_hip)
+     add_executable(split_gdn_tc_test ${_sp}/tools/gdn_tc_test.cu)
+     target_include_directories(split_gdn_tc_test PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(split_gdn_tc_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0)
++    target_compile_definitions(split_gdn_tc_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def})
+     target_compile_options(split_gdn_tc_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+     set_target_properties(split_gdn_tc_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
+   endif()
++  # the Pascal (sm_60) fallbacks' arithmetic against CPU references (src/pascal_compat.cuh: DP4A, match_any, the WMMA tiles'
++  # elements). A ctest that skips (77) without a GPU; at FNX_ARCH >= 70 the header is empty and the test passes trivially.
++  if(NOT _fnx_hip)
++    add_executable(split_pascal_compat_test ${_sp}/tools/pascal_compat_test.cu)
++    target_include_directories(split_pascal_compat_test PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
++    target_compile_definitions(split_pascal_compat_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def})
++    target_compile_options(split_pascal_compat_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++    set_target_properties(split_pascal_compat_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
++    add_test(NAME split_pascal_compat_test COMMAND split_pascal_compat_test)
++    set_tests_properties(split_pascal_compat_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++  endif()
++  # Nano's hyper-connection kernels against CPU references (src/nano_hc.cuh); with a GGUF path as
++  # its argument it also runs layer 0's real hc tensors out of the file (not a ctest argument: the
++  # ctest run is the synthetic case). A ctest that skips (77) without a GPU
++  if(NOT _fnx_hip AND FNX_MODEL STREQUAL "nano")
++    add_executable(split_nano_hc_test ${_sp}/tools/nano_hc_test.cu ${_sp}/src/gguf.cpp)
++    target_include_directories(split_nano_hc_test PRIVATE ${_sp}/src ${_sp}/tools)
++    target_compile_definitions(split_nano_hc_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def})
++    target_compile_options(split_nano_hc_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++    set_target_properties(split_nano_hc_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
++    target_link_libraries(split_nano_hc_test PRIVATE Threads::Threads)
++    add_test(NAME split_nano_hc_test COMMAND split_nano_hc_test)
++    set_tests_properties(split_nano_hc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++  endif()
++  # nano_logits: phase 7's portable terminal-check driver (fnx_run's logits mode without its
++  # POSIX-only translation unit, which does not build on Windows)
++  if(FNX_MODEL STREQUAL "nano" AND NOT _fnx_hip)
++    set(_sp_nl_src ${_sp_engine})
++    list(REMOVE_ITEM _sp_nl_src ${_sp}/tools/sfnx.cpp)
++    add_executable(split_nano_logits ${_sp_nl_src} ${_sp}/tools/nano_logits.cpp ${_sp_kparts})
++    set_source_files_properties(${_sp}/tools/nano_logits.cpp PROPERTIES LANGUAGE CUDA)
++    target_include_directories(split_nano_logits PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
++    target_compile_definitions(split_nano_logits PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def} FNX_HOSTRING=1 FNX_DIR="${_sp}")
++    target_compile_options(split_nano_logits PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++    set_target_properties(split_nano_logits PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
++    target_link_libraries(split_nano_logits PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
++    set_target_properties(split_nano_logits PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
++  endif()
+   # fnx_run: sFNX's test driver (teacher-forced logits to an .lgr file, prompt/decode checks), the same engine objects with its own main
+   if(NOT _fnx_hip)
+     set(_sp_run_src ${_sp_engine})
+@@ -224,7 +298,7 @@ if(STRATA_BUILD_TESTS)
+     add_executable(split_fnx_run ${_sp_run_src} ${_sp}/tools/fnx_run.cpp ${_sp_kparts})
+     set_source_files_properties(${_sp}/tools/fnx_run.cpp PROPERTIES LANGUAGE CUDA)
+     target_include_directories(split_fnx_run PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+-    target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_DIR="${_sp}")
++    target_compile_definitions(split_fnx_run PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 ${_sp_model_def} FNX_HOSTRING=1 FNX_DIR="${_sp}")
+     target_compile_options(split_fnx_run PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+     set_target_properties(split_fnx_run PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+     find_package(CUDAToolkit REQUIRED)
+diff --git a/engine/src/split/src/attn_prompt.cuh b/engine/src/split/src/attn_prompt.cuh
+index 12c03dc..6e67fbf 100644
+--- a/engine/src/split/src/attn_prompt.cuh
++++ b/engine/src/split/src/attn_prompt.cuh
+@@ -22,7 +22,9 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
+                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
+                                                         const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
+                                                         int C, int r0, float* __restrict__ part) {
+-    using namespace nvcuda;
++#if FNX_ARCH >= 70 || FNX_HIP
++    using namespace nvcuda;   // Pascal's mma.h has no wmma namespace to name; the SIMT path below needs none
++#endif
+     extern __shared__ __align__(16) unsigned char ap_smem[];
+     __half* qh = reinterpret_cast<__half*>(ap_smem);           // [16][AP_LD]
+     __half* kv = qh + 16 * AP_LD;                               // [APC][AP_LD]: K, then V
+@@ -92,6 +94,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
+         gather(vc, c0, np, vr);
+         __syncthreads();
+         // S partials: warp w takes dimensions [32 w, 32 w + 32) (two k-steps) for each 16-position tile
++#if FNX_ARCH >= 70 || FNX_HIP
+         {
+             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+@@ -110,6 +113,16 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
+                 wmma::store_matrix_sync(st + warp * APC + pt * 16, fs[pt], AP_LDF, wmma::mem_row_major);
+             }
+         }
++#else
++        {
++            // Pascal: the same partials as f32 dots (pascal_compat.cuh), the block's threads over
++            // the tile's (row, position) pairs, each with this warp's 32 dims, into the same st
++            for (int e = tid; e < 16 * APC; e += AP_THREADS) {
++                const int r = e / APC, pos = e % APC;
++                st[r * AP_LDF + warp * APC + pos] = fnx_qk32_s60(qh + r * AP_LD + warp * 32, kv + pos * AP_LD + warp * 32);
++            }
++        }
++#endif
+         __syncthreads();
+         // the scores: thread (row r, positions c + 16 u) sums the eight partials; the row's online-softmax step (16
+         // lanes a row)
+@@ -150,6 +163,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
+         __syncthreads();
+         if (c0 + APC < ctx) gather(kc, c0 + APC, min(APC, ctx - c0 - APC), kr);
+         // P V: warp w takes O columns [32 w, 32 w + 32) (two 16-column tiles), the tile's positions in k-steps of 16
++#if FNX_ARCH >= 70 || FNX_HIP
+         {
+             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[AP_NPT];
+             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+@@ -168,6 +182,16 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
+                 wmma::store_matrix_sync(st + d0, fo, AP_LDF, wmma::mem_row_major);
+             }
+         }
++#else
++        {
++            // Pascal: the whole O tile as f32 dots (pascal_compat.cuh), the block's threads over
++            // its (row, column) pairs, into the same st the WMMA tiles store to
++            for (int e = tid; e < 16 * HD; e += AP_THREADS) {
++                const int m = e / HD, n = e % HD;
++                st[m * AP_LDF + n] = fnx_pv_s60(ph + m * AP_PLD, kv + n, AP_LD, APC);
++            }
++        }
++#endif
+         __syncthreads();
+         const float sc = ssc[orow];
+ #pragma unroll
+diff --git a/engine/src/split/src/card_split.hpp b/engine/src/split/src/card_split.hpp
+index 8b76e1b..82d987c 100644
+--- a/engine/src/split/src/card_split.hpp
++++ b/engine/src/split/src/card_split.hpp
+@@ -10,7 +10,7 @@ namespace fnx {
+ // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
+ // head split: NCARD_MAX is the largest count that passes both). 2, 3, 4, 6, 8
+ constexpr int NCARD_MAX = 8;
+-constexpr bool ncard_ok(int n) { return n >= 2 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
++constexpr bool ncard_ok(int n) { return n >= 1 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
+ 
+ // Value heads in key-head order (index i = k * (NVH / NKH) + s for value head s * NKH + k: a key head's value heads
+ // side by side), dealt in n equal runs: card c takes i in [c NVH / n, (c + 1) NVH / n). Its key heads are the ones
+@@ -26,6 +26,21 @@ constexpr int ff_lo(int n, int c) { return 32 * (c * (FF / 32 / n) + (c < FF / 3
+ constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+ 
+ namespace split_check {
++#if FNX_QWEN4
++// Qwen4 has two value heads per key head, and sixteen 32-value FF blocks.
++// Three and six cards cannot divide its sixteen attention query heads.
++constexpr int K2[2][2] = {{0, 8}, {8, 8}};
++constexpr int V2[2][16] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23},
++                           {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}};
++constexpr int F2[2][2] = {{0, 256}, {256, 512}};
++#elif FNX_NANO
++// Nano has one value head per key head (24 of each) and 128 32-value FF blocks.
++// Three and six cards cannot divide its sixteen DSA query heads.
++constexpr int K2[2][2] = {{0, 12}, {12, 12}};
++constexpr int V2[2][12] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
++                           {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}};
++constexpr int F2[2][2] = {{0, 2048}, {2048, 4096}};
++#else
+ // the two- and three-card splits the lab's bases (and prod's logits) are made with, written out: the rule above must
+ // give exactly these, value heads in this order
+ constexpr int K3[3][2] = {{0, 6}, {5, 6}, {10, 6}};
+@@ -37,6 +52,7 @@ constexpr int K2[2][2] = {{0, 8}, {8, 8}};
+ constexpr int V2[2][24] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 32, 33, 34, 35, 36, 37, 38, 39},
+                            {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 40, 41, 42, 43, 44, 45, 46, 47}};
+ constexpr int F2[2][2] = {{0, 320}, {320, 640}};
++#endif
+ 
+ // card c's value heads as the loader lists them (ascending) against a written-out list
+ template <int M>
+@@ -80,10 +96,20 @@ constexpr bool all_sound() {
+     return true;
+ }
+ }  // namespace split_check
++#if !FNX_QWEN4 && !FNX_NANO
+ static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
++#endif
+ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
+ static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
++#if FNX_QWEN4
++static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
++              "Qwen4 supports 2, 4 and 8 cards");
++#elif FNX_NANO
++static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
++              "Nano supports 2, 4 and 8 cards");
++#else
+ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
++#endif
+ 
+ }  // namespace fnx
+diff --git a/engine/src/split/src/dense.cuh b/engine/src/split/src/dense.cuh
+index fcb79b9..59f5cd4 100644
+--- a/engine/src/split/src/dense.cuh
++++ b/engine/src/split/src/dense.cuh
+@@ -180,9 +180,15 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
+ }
+ // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
+ // k_swiglu_stacked makes its split twin
++// dynamic-shared byte count for shexp_down_blocks' staging (tq then td); the launches of the
++// two kernels that call it (gu_sd_launch, gu_q4k_launch) pass this as the launch's shared size
++constexpr int shexp_smem_bytes(int T) { return T * SH_MAXF + (int) sizeof(float) * T * (SH_MAXF / 32); }
+ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
+-    __shared__ __align__(16) int8_t tq[T * SH_MAXF];
+-    __shared__ float td[T * (SH_MAXF / 32)];
++    // dynamic shared: the static form (T * SH_MAXF int8 + scales) exceeds the 48K shared limit
++    // when one card holds the whole shared expert (SH_MAXF = FF at NCARD=1) for T > 10
++    extern __shared__ __align__(16) int8_t tq_dyn[];
++    int8_t* tq = tq_dyn;
++    float* td = (float*) (tq_dyn + (size_t) T * SH_MAXF);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
+     for (int it = warp; it < T * nb; it += blockDim.x / 32) {
+         const int t = it / nb, b = it % nb;
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 0d7d002..cc2ca30 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -6,6 +6,9 @@
+ #include "env.hpp"
+ #include "peer_probe.hpp"
+ #include "pf_pick.hpp"
++#if FNX_NANO
++#include "nano_trunk.cuh"
++#endif
+ 
+ #include <cuda_runtime.h>
+ #ifndef _WIN32
+@@ -78,7 +81,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     int n_pages = ctx_pages + extra_pages;
+     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
+     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
++#if FNX_NANO
++    // Nano's margin, measured on this box (phase 6): of the free figure the pick sees, the decode
++    // buffers and the K/V pool took 446 MiB by the time prefill_alloc ran, the window graphs took
++    // ~340 MiB a card on two cards in this engine, and the rest is cuBLAS workspaces and drift.
++    // The Flash figure beside it (2000) is more than the whole free VRAM a 16 GB card has left
++    // after Nano's weights (1,983 MiB), so no pick could ever fit under it
++    constexpr size_t PF_MARGIN_MIB = 1152;
++#else
+     constexpr size_t PF_MARGIN_MIB = 2000;
++#endif
+     // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
+     // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
+     {
+@@ -171,6 +183,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         own_event(b->ev0);
+         ck(cudaEventCreate(&b->ev1), "event");
+         own_event(b->ev1);
++#if !FNX_NANO
+         const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
+         b->R = dalloc<float>((size_t) MAXT * D);
+         b->mixed = dalloc<float>((size_t) MAXT * N);
+@@ -223,6 +236,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         b->ple_emb = dalloc<float>((size_t) MAXT * N);
+         b->ple_key = dalloc<float>((size_t) 3 * MAXT * D);   // key, then room for gated and normalized rows
+         b->ple_val = dalloc<float>((size_t) MAXT * N);
++#endif
+         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
+         b->best_v = dalloc<float>(MAXT);
+         b->best_i = dalloc<int>(MAXT);
+@@ -253,6 +267,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         b->vc.assign(NL, nullptr);
+         b->qsa_ring.assign(NL, nullptr);
+         b->qsa_pooled.assign(NL, nullptr);
++#if !FNX_NANO
+         b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
+         b->qsa_q = dalloc<float>((size_t) MAXT * 512);
+         b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
+@@ -269,8 +284,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+             } else {
+                 b->S[l] = dalloc<float>((size_t) w.nv() * HS * HS);
+                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
+-                b->snap[l] = b->snap_block + snap_floats * k++;
++                b->snap[l] = b->snap_block + snap_floats * k;
+                 b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
++                ++k;
+             }
+         }
+         b->ple_hist = dalloc<float>((size_t) 9 * D);
+@@ -291,6 +307,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
+ #endif
+         b->att_ring.err = b->ring.err;
++#else
++        // FNX_NANO: the Nano trunk keeps all its own buffers (nano_trunk.cu) and never touches
++        // the Flash-Next scratch, QSA/PLE/GDN/KV buffers or hostring mailboxes; reclaiming them
++        // hands ~115 MiB back to the tiered expert VRAM budget. Only ring.err is needed by argmax.
++        b->ring.card = c;
++        b->ring.err = dalloc<unsigned>(1);
++        b->att_ring.card = c;
++        b->att_ring.err = b->ring.err;
++#endif
+         cb_.push_back(b);
+     }
+     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
+@@ -315,7 +340,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
+         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+     // the prompt path's buffers now, so the arena below is sized from what is left after them
++#if !FNX_NANO
+     prefill_alloc();
++#endif
++    // FNX_NANO: the Nano trunk (Engine::nano_chunk) keeps its own prompt
++    // buffers and never touches the Pf pool -- nano_trunk.cu has no pf_
++    // references at all. Allocating the pool anyway would hold ~572 MiB that
++    // the expert tier can use instead, so the Nano build skips it. (The
++    // standard prompt path is not reachable from the Nano binaries.)
+     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
+     // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
+     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
+@@ -388,7 +420,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
+         }
+     } else {
++#if !FNX_NANO
+         prefill_stages();
++#endif
++        // FNX_NANO: no Pf pool exists in this build (see prefill_alloc above),
++        // so there are no prompt-path stages to set up either.
+     }
+     for (int c = 0; c < NCARD; ++c) {
+         CardBuf* b = cb_[c];
+@@ -409,13 +445,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
+         } else {
+             b->n_pages = n_pages;
++#if !FNX_NANO
+             b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
++#endif
+         }
+         b->pt = dalloc<int>((size_t) b->n_pages);
+         b->pg.pt = b->pt;
+         b->pg.page = kvp_page(c);
+         b->pg.rows = kvp_rows(c);
+         b->pg.q8 = kv_q8();
++#if !FNX_NANO
+         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
+         for (int l = 0, slot = 0; l < NL; ++l)
+             if (is_attn(l)) {
+@@ -424,6 +463,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+                 b->qsa_pooled[l] = b->kc[l] + 2 * kv_halves;
+                 ++slot;
+             }
++#endif
+         {   // lane 0: the buffers above
+             LaneDev L;
+             L.pt = b->pt;
+@@ -825,6 +865,12 @@ void Engine::rows_upload(CardBuf& b, int T) {
+ 
+ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cell, float* emb, float* ple) const {
+     std::memset(ple, 0, (size_t) T * N * sizeof(float));
++#if FNX_NANO
++    // Nano has no PLE: no table to gather from (ple_table is null, and PLE_ORDERS 0 made the gather's ctx a
++    // zero-size array) and nothing in its trunk reads the rows, so they stay the zeroes above; only the
++    // token rows are embedded
++    for (int t = 0; t < T; ++t) embed_token(tok_at_cell(p0 + t), p0 + t, emb + (size_t) t * N);
++#else
+     static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+     const Tensor& pt = *m_.ple_table;
+     const size_t prb = pt.row_bytes();
+@@ -873,11 +919,18 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+             }
+         }
+     }
++#endif
+ }
+ 
+ // a sequence's device state on one card, in a fixed order: (pointer, bytes) pieces
+ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, bool mtp, int pos, bool kv, unsigned hist_half,
+                                                    const std::vector<int>& pages) {
++#if FNX_NANO
++    // the plain trunk's state (nano_trunk.cu); before its first read there is no state to move
++    // (a load of that empty state after reads began mismatches on size, loudly)
++    if (b.nano) return nano_trunk_pieces(b, w, kv);
++    return {};
++#endif
+     std::vector<std::pair<char*, size_t>> v;
+     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
+     for (int l = 0; l < NL; ++l) {
+diff --git a/engine/src/split/src/engine.hpp b/engine/src/split/src/engine.hpp
+index 5a9be07..685b4a5 100644
+--- a/engine/src/split/src/engine.hpp
++++ b/engine/src/split/src/engine.hpp
+@@ -118,6 +118,7 @@ public:
+     // segment into a host ring per lane that the drafter takes at its first round
+     void df2_attach(df2::Bridge& br);
+     bool df2_on() const { return df2_ != nullptr; }
++    bool has_draft() const { return mtp_ != nullptr; }   // FNX_NANO has none (its GGUF carries no MTP block)
+     struct Df2Req {
+         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
+         int tokens[df2::kDrafts] = {};
+@@ -373,6 +374,14 @@ private:
+     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
+     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
+     void mtp_enqueue(int T);
++#if FNX_NANO
++    // the plain Nano trunk's entry points (nano_trunk.cu): verify / prefill / reset run through
++    // it instead of the Flash-shaped paths; its state pieces are state_pieces()'s Nano branch
++    void nano_chunk(const int* tokens, int T, int pos0, bool prompt, bool want_logits);
++    std::vector<int> nano_verify(const std::vector<int>& tokens);
++    void nano_prefill(const std::vector<int>& tokens);
++    void nano_reset();
++#endif
+     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
+     const Mtp* mtp_ = nullptr;
+     std::vector<Pf*> pf_;
+diff --git a/engine/src/split/src/engine_common.cu b/engine/src/split/src/engine_common.cu
+index 11b4435..38ed7ac 100644
+--- a/engine/src/split/src/engine_common.cu
++++ b/engine/src/split/src/engine_common.cu
+@@ -647,6 +647,10 @@ void Engine::load_state(const SeqState& s) {
+ 
+ void Engine::reset() {
+     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("reset: a window is not committed");
++#if FNX_NANO
++    nano_reset();
++    return;
++#endif
+     for (int c = 0; c < NCARD; ++c) {
+         CardBuf& b = *cb_[c];
+         const CardW& w = m_.cards[c];
+@@ -670,6 +674,9 @@ void Engine::commit(int n) {
+     const int T = (int) pending_.size();
+     if (T == 0) throw std::runtime_error("commit: no window to commit");
+     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
++#if FNX_NANO
++    if (n < T) throw std::runtime_error("commit: the Nano trunk keeps no per-row snapshots: commit the whole window");
++#endif
+     if (n < T) {
+         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
+         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
+@@ -803,6 +810,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
+     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify: the last window is not committed");
+     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
+     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
++#if FNX_NANO
++    {
++        std::vector<int> out = nano_verify(tokens);
++        pending_ = tokens;
++        return out;
++    }
++#endif
+     arena_churn();
+     ensure_pages(pos_ + T);
+     const auto t0 = std::chrono::steady_clock::now();
+diff --git a/engine/src/split/src/engine_impl.hpp b/engine/src/split/src/engine_impl.hpp
+index 98957b2..402b436 100644
+--- a/engine/src/split/src/engine_impl.hpp
++++ b/engine/src/split/src/engine_impl.hpp
+@@ -13,6 +13,10 @@
+ 
+ namespace fnx {
+ 
++#if FNX_NANO
++struct NanoTrunk;   // nano_trunk.cuh: the plain Nano trunk's per-card state
++#endif
++
+ // a lane's state on one card: its page table, recurrent states and histories, QSA raw-key rings; the engine's
+ // current-lane pointers in CardBuf are a copy of the lane's (Engine::use_lane)
+ struct LaneDev {
+@@ -45,6 +49,9 @@ struct CardBuf {
+     void* sh_hq;                      // its h as q8_1
+     float *ple_emb, *ple_key, *ple_val;
+     float* head_logits;
++#if FNX_NANO
++    NanoTrunk* nano = nullptr;   // the plain Nano trunk's state (nano_trunk.cu), made at its first read
++#endif
+     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()
+     float* tk_v = nullptr;
+     unsigned* tk_err = nullptr;
+diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
+index 7a00761..517b693 100644
+--- a/engine/src/split/src/gguf.cpp
++++ b/engine/src/split/src/gguf.cpp
+@@ -27,6 +27,9 @@
+ #include <stdexcept>
+ 
+ #include "tensor_convert.hpp"
++#if FNX_QWEN4
++#include "qwen4_tensors.hpp"
++#endif
+ 
+ namespace fnx {
+ 
+@@ -47,11 +50,14 @@ TypeInfo type_info(uint32_t t) {
+         case T_Q5_K: return {256, 176};
+         case T_Q6_K: return {256, 210};
+         case T_IQ4_NL: return {32, 18};
++        case T_IQ2_XXS: return {256, 66};
++        case T_IQ2_XS: return {256, 74};
+         case T_IQ3_XXS: return {256, 98};
+         case T_IQ3_S: return {256, 110};
+         case T_IQ2_S: return {256, 82};
+         case T_IQ4_XS: return {256, 136};
+         case T_Q2_0: return {64, 18};
++        case T_MXFP4: return {32, 17};   // ggml block_mxfp4: one E8M0 byte + 16 nibble bytes per 32 values
+     }
+     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
+ }
+@@ -62,6 +68,22 @@ size_t Tensor::row_bytes() const {
+ }
+ 
+ namespace {
++#if (FNX_QWEN4 || FNX_NANO) && defined(_MSC_VER)
++// MSVC has no GCC overflow builtins. Keep the same checked uint64 arithmetic
++// for this opt-in native Windows build, including when out aliases an input.
++bool q4_mul_overflow(uint64_t a, uint64_t b, uint64_t* out) {
++    if (a && b > UINT64_MAX / a) return true;
++    *out = a * b;
++    return false;
++}
++bool q4_add_overflow(uint64_t a, uint64_t b, uint64_t* out) {
++    if (b > UINT64_MAX - a) return true;
++    *out = a + b;
++    return false;
++}
++#define __builtin_mul_overflow q4_mul_overflow
++#define __builtin_add_overflow q4_add_overflow
++#endif
+ struct Cur {
+     const uint8_t* p;
+     const uint8_t* end;
+@@ -129,6 +151,11 @@ Gguf::Gguf(const std::string& first) {
+     } else {
+         load_shard(first, true);
+     }
++#if FNX_QWEN4
++    // Split before type conversion: inject and beta/alpha become F32, while
++    // down and qkv/gate use the existing Q8_0 conversion and card slicers.
++    qwen4::unfuse(tensors_);
++#endif
+     convert_small_tensors();
+ }
+ 
+diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
+index 88d0dc3..7fbb659 100644
+--- a/engine/src/split/src/gguf.hpp
++++ b/engine/src/split/src/gguf.hpp
+@@ -22,8 +22,9 @@ namespace fnx {
+ 
+ enum GgmlType : uint32_t {
+     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q8_1 = 9, T_Q2_K = 10,
+-    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
+-    T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42,   // 42: Strata's 64-value 2-bit blocks (not in llama.cpp)
++    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ2_XXS = 16, T_IQ2_XS = 17,
++    T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
++    T_IQ4_XS = 23, T_BF16 = 30, T_MXFP4 = 39, T_Q2_0 = 42,   // 42: Strata's 64-value 2-bit blocks (not in llama.cpp)
+ };
+ 
+ struct TypeInfo {
+diff --git a/engine/src/split/src/hc.cuh b/engine/src/split/src/hc.cuh
+index 51ddeb3..58d5c42 100644
+--- a/engine/src/split/src/hc.cuh
++++ b/engine/src/split/src/hc.cuh
+@@ -14,6 +14,48 @@
+ // second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
+ namespace {
+ 
++#if FNX_NANO
++// Nano's hyper-connection is not this kernel's: there is no low-rank down/up (the read and write weights are
++// [HC] vectors and the mix is [HC][HC]), so the tiling below has no true constants for it. What the rest of
++// kernels.cu needs from this file is the scratch geometry, the args struct and the launcher: the constants
++// here are placeholders that only size that scratch (H_ROWS counts the streams, nothing else), the struct is
++// the same shape, and the launcher refuses plainly until the Nano HC kernel lands (the HC port phase)
++constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
++constexpr int H_ROWS = HC, H_RG = 1;
++constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
++constexpr int H_UPC = 32, H_TPRU = 16, H_UB = 0;
++
++__host__ __device__ constexpr unsigned hc_bar_mod(unsigned g) { return 0xffffffffu / g * g; }
++
++struct HcArgs {
++    float* R;
++    const float* bo;
++    const float* inj_prev;
++    const float* w_norm;
++    Q8S w_down;
++    Q8S w_up;
++    const uint16_t* w_inj;
++    float eps;
++    float* mixed;
++    float* inject;
++    float* part;   // [H_NS][T][H_ROWS]
++    float* ssp;    // [T][H_NS]: the slices' square sums
++    int8_t* loq;   // [T][LR]: lo as int8 per 32
++    float* lod;    // [T][LR / 32]: their scales
++    unsigned* bar;       // the grid barrier's counter (modulo hc_bar_mod(grid))
++    unsigned* err;       // bit 4: a barrier timed out
++    block_q8_1* q8;      // mixed as q8_1 too, or null
++    int8_t* tq = nullptr;   // and its split twin, or null
++    float* td = nullptr;
++};
++
++template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
++    (void) a, (void) st, (void) one, (void) grid;
++    throw std::runtime_error("hc_read: Mistral 5 Nano's hyper-connection read is not implemented yet (its "
++                             "streams mix with [HC][HC] weights, not the low-rank down/up this file tiles); "
++                             "the HC kernel is the next phase of the port");
++}
++#else
+ // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
+ constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
+ constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
+@@ -391,5 +433,6 @@ template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int
+     if (grid < H_BLOCKS) k_hc<T, false, true><<<grid, H_DT, 0, st>>>(a);
+     else k_hc<T, false, false><<<grid, H_DT, 0, st>>>(a);
+ }
++#endif   // FNX_NANO
+ 
+ }  // namespace
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 36f8d3d..f558b81 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -18,6 +18,7 @@
+ 
+ #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
+ #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
++#include "pascal_compat.cuh"   // Pascal (sm_60): the DP4A / WMMA / match_any fallbacks for the kernels below (empty at FNX_ARCH >= 70)
+ 
+ // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
+ // so only the template kernels they instantiate: one file's ~700 kernels took ~7 minutes on one core
+@@ -293,6 +294,7 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
+ 
+ // ---------------------------------------------------------------- hyper-connection read
+ #include "hc.cuh"
++#include "nano_hc.cuh"   // FNX_NANO: the [HC][HC] hyper-connection read/write (empty for the other models)
+ 
+ // ---------------------------------------------------------------- MoE routing, swiglu, combine
+ __global__ void k_topk(const float* logits, int* topi, float* topw) {
+@@ -504,6 +506,11 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
+ // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
+ // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
+ constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
++// the chunk positions whose K rows shared memory holds at once: all ATT_CH, except Nano, where q
++// (16 heads x 256) beside a full chunk needs 51,392 of the 49,152 static shared bytes a block may
++// use; Nano takes the chunk in two halves instead, the same positions in the same order, its
++// online softmax rescaling twice as often (the split-K merge rescales the same way)
++constexpr int ATT_KKH = FNX_NANO ? 16 : ATT_CH;
+ constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
+ struct AttPart {
+     float m, z;
+@@ -531,8 +538,8 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
+     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
+     const int p0 = s * len, p1 = min(ctx, p0 + len);
+     __shared__ float q[ATT_MAXH][HD];
+-    __shared__ float kk[ATT_CH][HD + 1];
+-    __shared__ float e[ATT_MAXH][ATT_CH];
++    __shared__ float kk[ATT_KKH][HD + 1];
++    __shared__ float e[ATT_MAXH][ATT_KKH];
+     __shared__ float scale[ATT_MAXH];
+     for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
+     constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);   // heads per warp: warp w keeps heads w, w + 8
+@@ -547,48 +554,54 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
+ #pragma unroll 1
+     for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
+         const int np = min(ATT_CH, p1 - c0);
+-        // the chunk's K rows into shared memory and this thread's dimension of its V rows into registers
+-        float vr[ATT_CH];
++        // the chunk in ATT_KKH halves (one pass where ATT_KKH == ATT_CH): the half's K rows into
++        // shared memory and this thread's dimension of its V rows into registers
++        float vr[ATT_KKH];
++        for (int base = 0; base < np; base += ATT_KKH) {
++            const int nph = min(ATT_KKH, np - base);
+ #pragma unroll
+-        for (int pp = 0; pp < ATT_CH; ++pp) {
+-            const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
+-            if (g.q8) {
+-                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
+-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+-                continue;
++            for (int pp = 0; pp < ATT_KKH; ++pp) {
++                const int off = base + pp;
++                const int pos = pp < nph ? (list ? list[c0 + off] : c0 + off) : 0;
++                if (g.q8) {
++                    const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
++                    kk[pp][i] = pp < nph ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
++                    vr[pp] = pp < nph ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
++                    continue;
++                }
++                const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
++                kk[pp][i] = pp < nph ? __half2float(kc[r]) : 0.f;
++                vr[pp] = pp < nph ? __half2float(vc[r]) : 0.f;
+             }
+-            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
+-            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
+-            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
+-        }
+-        __syncthreads();
+-        // head warp + 8 k: lane = position; its score, then the head's online-softmax step
++            __syncthreads();
++            // head warp + 8 k: lane = position in the half; its score, then the head's online-softmax step
+ #pragma unroll
+-        for (int k = 0; k < HPW; ++k) {
+-            const int hh = warp + k * (HD / 32);
+-            if (hh >= nh) break;
+-            float sacc = 0.f;
++            for (int k = 0; k < HPW; ++k) {
++                const int hh = warp + k * (HD / 32);
++                if (hh >= nh) break;
++                float sacc = 0.f;
++                if (lane < ATT_KKH)
+ #pragma unroll 8
+-            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+-            const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
+-            const float mn = fmaxf(m[k], wmax(sv));
+-            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+-            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+-            z[k] = z[k] * sc + wsum(w);
+-            m[k] = mn;
+-            e[hh][lane] = w;
+-            if (lane == 0) scale[hh] = sc;
+-        }
+-        __syncthreads();
++                    for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
++                const float sv = lane < nph ? sacc * rsqrtf((float) HD) : -INFINITY;
++                const float mn = fmaxf(m[k], wmax(sv));
++                const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
++                const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
++                z[k] = z[k] * sc + wsum(w);
++                m[k] = mn;
++                if (lane < ATT_KKH) e[hh][lane] = w;
++                if (lane == 0) scale[hh] = sc;
++            }
++            __syncthreads();
+ #pragma unroll
+-        for (int hh = 0; hh < ATT_MAXH; ++hh)
+-            if (hh < nh) acc[hh] *= scale[hh];
++            for (int hh = 0; hh < ATT_MAXH; ++hh)
++                if (hh < nh) acc[hh] *= scale[hh];
+ #pragma unroll
+-        for (int pp = 0; pp < ATT_CH; ++pp)
++            for (int pp = 0; pp < ATT_KKH; ++pp)
+ #pragma unroll
+-            for (int hh = 0; hh < ATT_MAXH; ++hh)
+-                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
++                for (int hh = 0; hh < ATT_MAXH; ++hh)
++                    if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
++        }
+     }
+ #pragma unroll
+     for (int hh = 0; hh < ATT_MAXH; ++hh) {
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index f5c2eed..4f33414 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1,4 +1,7 @@
+ #include "model.hpp"
++#if FNX_NANO
++#include "nano_tensors.hpp"   // the measured block pattern load_card classifies Nano's layers by (phase 5)
++#endif
+ #include "card_check.hpp"
+ #include "env.hpp"
+ #include "expert_residency.hpp"
+@@ -42,8 +45,46 @@
+ 
+ namespace fnx {
+ 
++#if FNX_NANO
++NanoTierPool::~NanoTierPool() {
++    for (int c = 0; c < NCARD; ++c) {
++        if (vram[c]) {
++            cudaSetDevice(dev[c]);
++            cudaFree(vram[c]);
++            vram[c] = nullptr;
++        }
++    }
++    for (size_t i = 0; i < ram_chunks.size(); ++i) {
++        if (i < ram_pinned.size() && ram_pinned[i]) cudaHostUnregister(ram_chunks[i]);
++        std::free(ram_chunks[i]);
++    }
++    ram_chunks.clear();
++    ram_pinned.clear();
++}
++#endif
++
+ namespace {
+ 
++#if FNX_NANO
++long nano_avail_ram_mib() {
++#ifdef _WIN32
++    MEMORYSTATUSEX st{};
++    st.dwLength = sizeof(st);
++    if (!GlobalMemoryStatusEx(&st)) return -1;
++    return (long) (st.ullAvailPhys / (1024ull * 1024ull));
++#else
++    std::FILE* f = std::fopen("/proc/meminfo", "r");
++    if (!f) return -1;
++    char line[256];
++    long kb = -1;
++    while (std::fgets(line, sizeof line, f))
++        if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
++    std::fclose(f);
++    return kb < 0 ? -1 : kb / 1024;
++#endif
++}
++#endif
++
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+ }
+@@ -115,6 +156,13 @@ void check_cards() {
+     for (int dev = 0; dev < NCARD; ++dev) {
+         cudaDeviceProp prop;
+         ck(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties");
++        {
++            char bus[32] = {};
++            if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) std::snprintf(bus, sizeof bus, "unknown");
++            std::fprintf(stderr, "fnx: card %d: %s (pci %s, sm_%d%d, %.1f GiB)\n",
++                         dev, prop.name, bus, prop.major, prop.minor,
++                         (double) prop.totalGlobalMem / (double) (1ull << 30));
++        }
+ #if FNX_HIP
+         // the code objects in the binary: gfx1201 (R9700, RX 9070; run), gfx1200 (RX 9060) and gfx1100..1103 (RDNA3; not run on a multi-card PC): the card's gfx name, not a
+         // compute capability. Any other card would find no kernels
+@@ -248,7 +296,13 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
+         int l = -1, n = 0;
+         if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) gs[(size_t) l].names.push_back(kv.first);
+     }
++#if FNX_NANO
++    // Nano's head has no down/up pair: a plain norm over N, and the streams are read with
++    // hc_head_read.weight into CardW's head_read
++    gs[NL].names = {"output_norm.weight", "hc_head_read.weight", "output.weight"};
++#else
+     gs[NL].names = {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight"};
++#endif
+ #endif
+     gs[NL].cached = true;
+     return gs;
+@@ -283,6 +337,16 @@ struct Up {
+                                      " the window reads it at");
+         return put<float>(t.data, t.nbytes);
+     }
++    uint16_t* f16_from_f32(const Tensor& t, size_t n) {
++        if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
++        if (t.nbytes != n * 4)
++            throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
++                                     " the window reads it at");
++        const float* src = (const float*) t.data;
++        std::vector<uint16_t> h(n);
++        for (size_t i = 0; i < n; ++i) h[i] = f32_to_f16(src[i]);
++        return put<uint16_t>(h.data(), n * sizeof(uint16_t));
++    }
+     // where a tensor's routed experts are assembled: with an ExpertCache (host_of) their mapped page-locked host copy,
+     // else tmp
+     uint8_t* expert_buf(size_t bytes, const char** host_of, std::vector<uint8_t>& tmp) {
+@@ -588,7 +652,7 @@ struct Up {
+             throw std::runtime_error(t.name + ": rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") asked for, it has " +
+                                      std::to_string(t.ne[1]) + " a matrix");
+     }
+-    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride) {
++    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
+         row_range(t, r0, r1);
+         DW w;
+         w.type = t.type;
+@@ -597,9 +661,11 @@ struct Up {
+         w.row_bytes = t.row_bytes();
+         stride = (size_t) w.n_out * w.row_bytes;
+         const size_t src_mat = (size_t) t.ne[1] * w.row_bytes;
+-        std::vector<uint8_t> h((size_t) t.ne[2] * stride);
++        std::vector<uint8_t> tmp;
++        const size_t bytes = (size_t) t.ne[2] * stride;
++        uint8_t* h = expert_buf(bytes, host_of, tmp);
+         for (int64_t e = 0; e < t.ne[2]; ++e) std::memcpy(&h[e * stride], t.data + e * src_mat + (size_t) r0 * w.row_bytes, stride);
+-        w.p = put<uint8_t>(h.data(), h.size());
++        place(w, h, bytes, stride, host_of);
+         return w;
+     }
+     // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
+@@ -636,7 +702,18 @@ struct Up {
+     }
+     // per expert: every row, input blocks [b0, b1) (down), expert-major
+     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
++#if FNX_QWEN4 || FNX_NANO
++        // Callers count 32-value units. Qwen4's IQ3_S/IQ4_XS/Q4_K down
++        // weights use 256-value blocks; each two-card FF slice is 256 wide.
++        // Nano's IQ2_XXS/Q2_K down experts are 256-value blocks the same way.
++        const TypeInfo ti = type_info(t.type);
++        if (ti.block < 32 || ti.block % 32 || b0 % (ti.block / 32) || b1 % (ti.block / 32))
++            throw std::runtime_error("qwen4: " + t.name + ": FF slice cuts a quantization block");
++        b0 /= ti.block / 32;
++        b1 /= ti.block / 32;
++#else
+         const TypeInfo ti = block32(t);
++#endif
+         DW w;
+         w.type = t.type;
+         w.n_in = (b1 - b0) * ti.block;
+@@ -664,8 +741,160 @@ std::vector<int> range(int a, int b) {
+     return v;
+ }
+ 
+-#if FNX_27B
+-// The 27B's layers on a card, from load_card's channel lists: the recurrent layers as Flash-Next's; attention split by
++#if FNX_NANO
++// One Nano layer, classified by nano_tensors.hpp's measured block pattern (phase 5): the attention
++// sublayer is GDP in 32 blocks and DSA in eight; the FFN sublayer is the latent MoE in 28 blocks, the
++// dense FFN in four, and absent in eight. Nothing in this GGUF is fused (q/k/v separate, no gate half
++// on the experts, no gate on the shared expert), so every tensor is recorded on its own, in the file's
++// layout, and only where the pattern says the block holds it: a dense block is never asked for a router
++// or experts, an attention-only block for no FFN tensor at all. The slices follow card_split.hpp's rule
++// as the constructor dealt it (this card's key/value heads, the experts' FF width, the output rows);
++// what has no split rule yet (the latent pair, the dense FFN, the conv, the DSA KV head) is copied
++// whole to every card. GDP's k and v rows are stage-major ([stage][head][dim]: llama.cpp's build_gdp
++// views), beta's rows [stage][key head]; both are recorded in the file's order for this card's heads.
++// The kernels that read these records land with the execution path (HC -> GDP -> latent MoE -> DSA).
++void load_layer_nano(Stager& st, CardW& c, Up& up, int card_idx, int l, LayerW& w, const char** hg, const char** hd,
++                     const std::vector<std::vector<int>>* nano_slot, NanoTierPool* tp) {
++    auto L = [&](const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
++    w.attn_norm = up.f32(L("attn_norm.weight"), N);
++    if (!nano::is_dsa_block(l)) {
++        // GDP: q by this card's key heads; k and v by stage, then this card's heads; the gate and the
++        // output's input blocks by this card's value heads (the inner vector is value-head major)
++        std::vector<int> qrows, krows, vrows, grows, vblocks;
++        for (int k = c.k0; k < c.k0 + c.nk; ++k)
++            for (int i = 0; i < HS; ++i) qrows.push_back(k * HS + i);
++        for (int s = 0; s < nano::GDP_HH; ++s)
++            for (int k = c.k0; k < c.k0 + c.nk; ++k)
++                for (int i = 0; i < HS; ++i) krows.push_back(s * NKH * HS + k * HS + i);
++        for (int s = 0; s < nano::GDP_HH; ++s)
++            for (int v : c.vheads)
++                for (int i = 0; i < nano::GDP_VHS; ++i) vrows.push_back(s * NVH * nano::GDP_VHS + v * nano::GDP_VHS + i);
++        for (int v : c.vheads) {
++            for (int i = 0; i < nano::GDP_VHS; ++i) grows.push_back(v * nano::GDP_VHS + i);
++            vblocks.push_back(v * (nano::GDP_VHS / 32)), vblocks.push_back(v * (nano::GDP_VHS / 32) + 1);
++        }
++        w.wq = up.dense(up.rows(L("attn_q.weight"), qrows));
++        w.wk = up.dense(up.rows(L("attn_k.weight"), krows));
++        w.wv = up.dense(up.rows(L("attn_v.weight"), vrows));
++        w.wo = up.dense(up.cols(L("attn_output.weight"), vblocks));
++        w.attn_gate = up.dense(up.rows(L("attn_gate.weight"), grows));
++        w.conv = up.f32_rows(L("ssm_conv1d.weight"), range(0, nano::CONV_CH), 4);
++        w.ssm_alpha = up.dense(up.rows(L("ssm_alpha.weight"), range(c.k0, c.k0 + c.nk)));
++        std::vector<int> brows;
++        for (int s = 0; s < nano::GDP_HH; ++s)
++            for (int k = c.k0; k < c.k0 + c.nk; ++k) brows.push_back(s * NKH + k);
++        w.ssm_beta = up.dense(up.rows(L("ssm_beta.weight"), brows));
++        w.ssm_a = up.f32(L("ssm_a.weight"), NKH);
++        w.dt_bias = up.f32(L("ssm_dt.bias"), NKH);
++        w.ssm_norm = up.f32(L("ssm_norm.weight"), nano::GDP_INNER);
++    } else {
++        // DSA: q and the output by this card's query heads; the single KV head whole (the K/V cache
++        // is split by position, as Flash-Next's); the indexer whole on every card, as Flash-Next's
++        std::vector<int> qrows, woblocks;
++        for (int h = c.q0; h < c.q0 + c.nq; ++h) {
++            for (int i = 0; i < HD; ++i) qrows.push_back(h * HD + i);
++            for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
++        }
++        w.wq = up.dense(up.rows(L("attn_q.weight"), qrows));
++        w.wk = up.dense(up.rows(L("attn_k.weight"), range(0, NKVH * HD)));
++        w.wv = up.dense(up.rows(L("attn_v.weight"), range(0, NKVH * HD)));
++        w.wo = up.dense(up.cols(L("attn_output.weight"), woblocks));
++        w.idx_qb = up.dense(up.rows(L("indexer.attn_q_b.weight"), range(0, QSA_HEADS * QSA_KEY)));
++        w.idx_k = up.dense(up.rows(L("indexer.attn_k.weight"), range(0, QSA_KEY)));
++        w.idx_proj = up.dense(up.rows(L("indexer.proj.weight"), range(0, QSA_HEADS)));
++        w.idx_qn = up.f32(L("indexer.q_norm.weight"), N);
++        w.idx_qn_b = up.f32(L("indexer.q_norm.bias"), N);
++        w.idx_kn = up.f32(L("indexer.k_norm.weight"), QSA_KEY);
++        w.idx_kn_b = up.f32(L("indexer.k_norm.bias"), QSA_KEY);
++    }
++    if (nano::is_dense_block(l)) {
++        w.ffn_norm = up.f32(L("ffn_norm.weight"), N);
++        w.ffn_up = up.dense(up.rows(L("ffn_up.weight"), range(0, FFD)));
++        w.ffn_down = up.dense(up.cols(L("ffn_down.weight"), range(0, FFD / 32)));
++    } else if (!nano::is_attn_only_block(l)) {
++        // the latent MoE: router and latent_down read the sublayer-start streams (hc_moe_read, in the
++        // HC loop above); the experts run in the latent space, split by their FF width like the
++        // router's; the shared expert reads the attention output and is split the same way
++        w.ffn_norm = up.f32(L("ffn_norm.weight"), N);
++        w.hc_moe_read = up.f32(L("hc_moe_read.weight"), HC);
++        if (env_int("FNX_NANO_ROUTER_F16", 1) != 0)
++            w.gate_inp_f16 = up.f16_from_f32(L("ffn_gate_inp.weight"), (size_t) N * NEXP);
++        else
++            w.gate_inp = up.f32(L("ffn_gate_inp.weight"), (size_t) N * NEXP);
++        w.exp_probs_b = up.f32(L("exp_probs_b.bias"), NEXP);
++        w.latent_down = up.dense(up.rows(L("ffn_latent_down.weight"), range(0, nano::LATENT)));
++        w.latent_up = up.dense(up.rows(L("ffn_latent_up.weight"), range(0, N)));
++        w.routed_norm = up.f32(L("ffn_routed_norm.weight"), nano::LATENT);
++        w.pre_exp_norm = up.f32(L("ffn_pre_exp_norm.weight"), N);
++        if (nano_slot && tp) {
++            // Dynamic 3-tier assembly (phase 9): pack initial Tier 1 (VRAM) experts contiguously
++            // into this layer's slice of the global VRAM pool, and pack initial Tier 2 (RAM)
++            // experts from Stager's already-read layer buffer into pre-sliced per-card RAM slots.
++            const std::vector<int>& slots = (*nano_slot)[(size_t) l];
++            const Tensor& tu = L("ffn_up_exps.weight");
++            const Tensor& td = L("ffn_down_exps.weight");
++            DW wu;
++            wu.type = tu.type;
++            wu.n_in = (int) tu.ne[0];
++            wu.n_out = c.ff1 - c.ff0;
++            wu.row_bytes = tu.row_bytes();
++            w.gu_e_stride = (size_t) wu.n_out * wu.row_bytes;
++            const size_t up_src_mat = (size_t) tu.ne[1] * wu.row_bytes;
++
++            const TypeInfo ti = type_info(td.type);
++            if (ti.block < 32 || ti.block % 32) throw std::runtime_error("nano tier: " + td.name + ": block not a 32-value multiple");
++            const int b0 = (c.ff0 / 32) / (ti.block / 32), b1 = (c.ff1 / 32) / (ti.block / 32);
++            DW wd;
++            wd.type = td.type;
++            wd.n_in = (b1 - b0) * ti.block;
++            wd.n_out = (int) td.ne[1];
++            wd.row_bytes = (size_t) (b1 - b0) * ti.bytes;
++            w.down_e_stride = (size_t) wd.n_out * wd.row_bytes;
++            const size_t dn_src_row = td.row_bytes(), dn_src_mat = (size_t) td.ne[1] * dn_src_row;
++            if (w.gu_e_stride != tp->up_stride || w.down_e_stride != tp->dn_stride)
++                throw std::runtime_error("nano tier: layer " + std::to_string(l) + " expert stride mismatch");
++
++            auto pack_expert = [&](int e, uint8_t* dst) {
++                std::memcpy(dst, tu.data + (size_t) e * up_src_mat + (size_t) c.ff0 * wu.row_bytes, w.gu_e_stride);
++                uint8_t* ddst = dst + tp->up_stride;
++                const uint8_t* dsrc = td.data + (size_t) e * dn_src_mat + (size_t) b0 * ti.bytes;
++                for (int64_t r = 0; r < wd.n_out; ++r)
++                    std::memcpy(ddst + (size_t) r * wd.row_bytes, dsrc + (size_t) r * dn_src_row, wd.row_bytes);
++            };
++
++            const int base = tp->init_vram_base[(size_t) l], cnt = tp->init_vram_cnt[(size_t) l];
++            if (cnt > 0) {
++                std::vector<uint8_t> buf((size_t) cnt * tp->slot_bytes);
++                for (int e = 0; e < NEXP; ++e) {
++                    const int gs = slots[(size_t) e];
++                    if (gs >= 0) pack_expert(e, buf.data() + (size_t) (gs - base) * tp->slot_bytes);
++                }
++                ck(cudaMemcpy(tp->vram[card_idx] + (size_t) base * tp->slot_bytes, buf.data(), buf.size(), cudaMemcpyHostToDevice),
++                   "nano tier vram init");
++            }
++            if (tp->ram_slots > 0) {
++                const std::vector<int>& rslots = tp->init_ram_slot[(size_t) l];
++                for (int e = 0; e < NEXP; ++e) {
++                    const int rs = rslots[(size_t) e];
++                    if (rs >= 0) pack_expert(e, tp->ram_ptr(rs, card_idx));
++                }
++            }
++            wu.p = tp->vram[card_idx];
++            wd.p = tp->vram[card_idx] + tp->up_stride;
++            w.gu_e = wu;
++            w.down_e = wd;
++        } else {
++            w.gu_e = up.expert_rows(L("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
++            w.down_e = up.expert_cols(L("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
++        }
++        w.sh_gu = up.dense(up.rows(L("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
++        w.sh_down = up.dense(up.cols(L("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
++        if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("nano: the shared expert is not Q8_0");
++    }
++}
++#endif
++
++#if FNX_27B: the recurrent layers as Flash-Next's; attention split by
+ // heads (K/V too: each card keeps its own heads' cache, src/s27_attn.cuh), q | gate, K and V stacked in one matrix;
+ // the dense FFN by FF width; then the head, and the draft layer (blk.NL, stage group NL + 1). Every matrix q8s reads
+ // is Q8_0: the 27B's path has no other matvec
+@@ -755,9 +984,24 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+ // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
+ // once this card is through with it.
+ // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
+-void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
+-               Store* store, bool host_experts) {
++void load_card(Stager& st, CardW& c, int card_idx, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
++               Store* store, bool host_experts, const std::vector<std::vector<int>>* nano_slot
++#if FNX_NANO
++               , NanoTierPool* tp
++#endif
++) {
+     ck(cudaSetDevice(c.dev), "cudaSetDevice");
++#if FNX_NANO
++    if (tp && tp->n_slots > 0) {
++        void* vp = nullptr;
++        ck(cudaMalloc(&vp, (size_t) tp->n_slots * tp->slot_bytes), "nano tier vram pool");
++        tp->vram[card_idx] = (char*) vp;
++        tp->dev[card_idx] = c.dev;
++        c.bytes += (size_t) tp->n_slots * tp->slot_bytes;
++    }
++#else
++    (void) card_idx;
++#endif
+     Up up{c, store};
+     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
+     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
+@@ -810,11 +1054,29 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
+         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
+         for (int h = 0; h < 2; ++h) {
++#if FNX_NANO
++            // an attention-only block holds no FFN sublayer, and the file holds no hc_ffn triple for
++            // it either (llama's trunk reads and writes the streams only when the sublayer exists)
++            if (h == 1 && nano::is_attn_only_block(l)) continue;
++
++            // Nano's triple: read [HC] f32, mix [HC][HC] f16 (raw bits: up.bf16 would refuse F16 and
++            // convert, neither of which is a copy), write [HC] f32; the Flash-Next slots stay null
++            w.hc_read[h] = up.f32(L(l, (std::string(hp[h]) + "read.weight").c_str()), HC);
++            const Tensor& mx = L(l, (std::string(hp[h]) + "mix.weight").c_str());
++            if (mx.type != T_F16 || mx.nbytes != (size_t) HC * HC * 2)
++                throw std::runtime_error("fnx: " + mx.name + " is not the [HC][HC] f16 the Nano HC record holds");
++            w.hc_mix[h] = up.put<uint16_t>(mx.data, mx.nbytes);
++            w.hc_write[h] = up.f32(L(l, (std::string(hp[h]) + "write.weight").c_str()), HC);
++#else
+             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
+             w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
+             w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+             w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
++#endif
+         }
++#if FNX_NANO
++        load_layer_nano(st, c, up, card_idx, l, w, hg, hd, nano_slot, tp);
++#else
+         const Tensor& gi = L(l, "ffn_gate_inp.weight");
+         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
+         if (gi.ne[1] != NEXP || gs.ne[1] != 1)
+@@ -880,11 +1142,18 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+                                          ", not the 4 by " + std::to_string(D) + " k_ple_conv reads");
+             c.ple_conv = up.f32(pc, 4 * D);
+         }
++#endif
+         st.done(l);
+     }
++#if FNX_NANO
++    c.head_norm = up.f32(st.t(NL, "output_norm.weight"), N);   // [N], not [D]: the head read collapses the streams first
++    c.head_read = up.f32(st.t(NL, "hc_head_read.weight"), HC);
++    // head_down / head_up stay null: Nano's head takes no down/up pair
++#else
+     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
+     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
+     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
++#endif
+     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+     st.done(NL);
+     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
+@@ -995,7 +1264,12 @@ struct MtpFiles {
+         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
+         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
+         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
+-#if !FNX_27B
++#if FNX_QWEN4
++        static_assert(BLOB == 884736, "Qwen4's Q2_0 expert blob");
++#elif FNX_NANO
++        // no blob to assert: BLOB is the byte layout of Strata's own draft-layer experts.bin, and Nano has no
++        // draft layer in this port (the GGUF carries no MTP block), so experts() is never Nano's to open
++#elif !FNX_27B
+         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
+ #endif
+         std::FILE* f = std::fopen(path.c_str(), "rb");
+@@ -1282,7 +1556,69 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
+ // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
+ // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
+ static void check_supported(const Gguf& g) {
++#if FNX_QWEN4
++    const std::string p = "qwen4exp.";
++    // block_count includes one MTP block after the 40-layer trunk.
++    if (g.i(p + "nextn_predict_layers") != 1 || g.i(p + "block_count") != NL + 1 ||
++        g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
++        g.i(p + "expert_used_count") != TOPK || g.i(p + "expert_feed_forward_length") != FF ||
++        g.i(p + "expert_shared_feed_forward_length") != FF_SH ||
++        g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH ||
++        g.i(p + "ssm.state_size") != HS || g.i(p + "ssm.inner_size") != NVH * HS ||
++        g.i(p + "ssm.conv_kernel") != 4 || g.i(p + "full_attention_interval") != 4 ||
++        g.i(p + "attention.head_count") != NQH || g.i(p + "attention.head_count_kv") != NKVH ||
++        g.i(p + "attention.key_length") != HD || g.i(p + "attention.value_length") != HD ||
++        g.i(p + "hyper_connection.count") != HC || g.i(p + "hyper_connection.low_rank") != LR ||
++        g.i(p + "rope.dimension_count") != NROT ||
++        g.i(p + "attention.indexer.head_count") != QSA_HEADS ||
++        g.i(p + "attention.indexer.key_length") != QSA_KEY ||
++        g.i(p + "attention.indexer.top_k") != QSA_TOP_K ||
++        g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
++        g.i(p + "ple.ngram_size") != PLE_ORDERS || g.i(p + "ple.heads_per_ngram") != PLE_HEADS / (PLE_ORDERS - 1))
++        throw std::runtime_error("qwen4: this GGUF's geometry is not Qwen4-35B-A3B's");
++#endif
++#if FNX_NANO
++    const std::string p = "nemochonk.";
++    // Nano's geometry, from the file's own metadata (phase 1's table, the arrays re-measured in phase 3): the
++    // scalars against the FNX_NANO constants, then the per-layer arrays, which carry the block pattern: the
++    // dense width on four blocks, the expert width on 28, one KV head on the eight DSA blocks, never two FFN
++    // kinds on one block. moe_latent_size 768 and ssm.inner_size 1536 (24 value heads of 64) have no model.hpp
++    // constant yet; they join the shape when the latent MoE and the GDP land
++    {
++        const std::vector<int64_t> ffl = g.ia(p + "feed_forward_length"), effl = g.ia(p + "expert_feed_forward_length"),
++                                   hkv = g.ia(p + "attention.head_count_kv");
++        bool shape = g.i(p + "block_count") == NL && g.i(p + "embedding_length") == N &&
++                     g.i(p + "expert_count") == NEXP && g.i(p + "expert_used_count") == TOPK &&
++                     g.i(p + "expert_shared_count") == 1 && g.i(p + "moe_latent_size") == 768 &&
++                     g.i(p + "expert_weights_norm") == 1 && g.i(p + "expert_gating_func") == 2 &&
++                     g.i(p + "ssm.group_count") == NKH && g.i(p + "ssm.time_step_rank") == NVH &&
++                     g.i(p + "ssm.state_size") == HS && g.i(p + "ssm.inner_size") == 1536 &&
++                     g.i(p + "ssm.conv_kernel") == 4 && g.i(p + "attention.head_count") == NQH &&
++                     g.i(p + "attention.key_length") == HD && g.i(p + "attention.value_length") == HD &&
++                     g.i(p + "attention.indexer.head_count") == QSA_HEADS &&
++                     g.i(p + "attention.indexer.key_length") == QSA_KEY &&
++                     g.i(p + "attention.indexer.top_k") == QSA_TOP_K && g.i(p + "hyper_connection.count") == HC &&
++                     ffl.size() == (size_t) NL && effl.size() == (size_t) NL && hkv.size() == (size_t) NL;
++        int nd = 0, nm = 0, na = 0;
++        if (shape)
++            for (int l = 0; l < NL; ++l) {
++                const bool d = ffl[(size_t) l] == FFD, m = effl[(size_t) l] == FF, a = hkv[(size_t) l] == NKVH;
++                if ((ffl[(size_t) l] && !d) || (effl[(size_t) l] && !m) || (hkv[(size_t) l] && !a) || (d && m)) shape = false;
++                nd += d, nm += m, na += a;
++            }
++        if (!shape || nd != 4 || nm != 28 || na != 8)
++            throw std::runtime_error("nano: this GGUF's geometry is not Mistral 5 Nano's");
++    }
++#endif
++#if FNX_NANO
++    // Nano's routed experts are IQ2_XXS, with Q2_K on two blocks' down rows (phase 2's measurement). They are
++    // accepted here so a Nano build stops refusing the file it was built for; acceptance is not a kernel: no
++    // dequantizer reads either type yet, so a load still stops later, where the first reader meets them
++    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S,
++                           T_IQ2_XXS, T_Q2_K, T_MXFP4};
++#else
+     const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
++#endif
+     for (const auto& kv : g.tensors()) {
+         const std::string& n = kv.first;
+         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+@@ -1316,6 +1652,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         g.i(p + "attention.key_length") != HD || g.i(p + "attention.value_length") != HD || g.i(p + "ssm.state_size") != HS ||
+         g.i(p + "ssm.inner_size") != NVH * HS || g.i(p + "ssm.conv_kernel") != 4 || g.i(p + "rope.dimension_count") != NROT)
+         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
++#elif FNX_QWEN4
++    const std::string p = "qwen4exp.";  // geometry checked by check_supported() above
++#elif FNX_NANO
++    const std::string p = "nemochonk.";  // geometry checked by check_supported() above
+ #else
+     const std::string p = "qwen4exp.";
+     if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+@@ -1334,6 +1674,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     }
+ #endif
+     eps = (float) g.f(p + "attention.layer_norm_rms_epsilon");
++#if FNX_NANO
++    eps_ln = (float) g.f(p + "attention.layer_norm_epsilon");
++#endif
+     rope_base = (float) g.f(p + "rope.freq_base");
+     // the trained length bounds the context (Engine refuses past it, or past it x FNX_ROPE_SCALE), so a model must name it
+     {
+@@ -1359,6 +1702,21 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         std::fprintf(stderr, "27b: %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), tok_embd->nbytes / 1e9, all ? "locked" : "read",
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+     }
++#elif FNX_NANO
++    // Nano has no PLE: no per_layer_token_embd to gather rows from and no ple.* metadata to read, so the
++    // gather's checks below are not Nano's. The token embedding alone is locked (the host reads one of its
++    // rows a token); ple_table stays null, and with PLE_LAYER at -1 load_card loads no PLE tensors either
++    if (tok_embd->type != T_Q8_0) throw std::runtime_error("nano: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
++    vocab = (int) tok_embd->ne[1];
++    if (g.t("output.weight").type != T_Q8_0 || g.t("output.weight").ne[0] != N || g.t("output.weight").ne[1] != vocab)
++        throw std::runtime_error("nano: output.weight is not the Q8_0 [" + std::to_string(N) + "][" + std::to_string(vocab) +
++                                 "] the head reads (token_embd's vocabulary)");
++    {   // the host gathers a row of it every window: a row read from the disk costs milliseconds, so keep it in RAM
++        const auto t0 = std::chrono::steady_clock::now();
++        const bool all = lock_tables({tok_embd}).empty();
++        std::fprintf(stderr, "nano: %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), tok_embd->nbytes / 1e9,
++                     all ? "locked" : "read", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    }
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+@@ -1487,14 +1845,22 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
+ #endif
+     const auto t0 = std::chrono::steady_clock::now();
++#if FNX_NANO
++    Stager st(g, stage_groups(g), NCARD, nano_tier ? 2 : 3);
++#else
+     Stager st(g, stage_groups(g), NCARD);
++#endif
+     std::vector<std::thread> th;
+     std::vector<std::string> errs(NCARD);
+     for (int c = 0; c < NCARD; ++c)
+         th.emplace_back([&, c] {
+             try {
+-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+-                          how == Load::HOLD || !resident.empty());
++                load_card(st, cards[c], c, resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
++                          how == Load::HOLD || !resident.empty(), nano_tier ? &nano_exp_slot : nullptr
++#if FNX_NANO
++                          , nano_pool.get()
++#endif
++                );
+             } catch (const std::exception& e) {
+                 errs[c] = e.what();
+                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+@@ -1514,6 +1880,280 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ void Model::choose_residency() {
+     resident.clear();
+     score.clear();
++#if FNX_NANO
++    nano_tier = false;
++    nano_exp_slot.clear();
++    nano_pool.reset();
++#endif
++#if FNX_NANO
++    // the plain trunk's tiered placement (phase 8): FNX_NANO_TIER_VRAM_GIB=G keeps the
++    // hottest experts (the profile's ranking, per byte) in G GiB of each card's VRAM and
++    // stages the rest from the file at run time. It replaces the cache plan wholesale: no
++    // host copies, no arena, `resident` stays empty so load_card takes the plain path and
++    // load_layer_nano does the tiered assembly.
++    if (const char* tier_s = std::getenv("FNX_NANO_TIER_VRAM_GIB")) {
++        char* end = nullptr;
++        const double gib = std::strtod(tier_s, &end);
++        if (end == tier_s || *end || gib <= 0)
++            throw std::runtime_error(std::string("fnx: FNX_NANO_TIER_VRAM_GIB: GiB (more than 0), not '") + tier_s + "'");
++        // phase 10: the plan below is written per-card (strides are the layer's expert
++        // bytes divided by NCARD, RAM slots hold all cards' slices), so it is exact for
++        // NCARD=1 as well: one card's slice is the whole expert. The 2-card-only guard
++        // that stood here is removed for the single-card tier build.
++        // the profile, read exactly as the cache plan below reads it (a file that is not
++        // Nano's tally count falls back to uniform tallies)
++        const char* prof_s = std::getenv("FNX_EXPERT_PROFILE");
++        const std::string prof_d = std::string(FNX_DIR) + "/data/expert-routes.bin";
++        const char* prof = prof_s ? prof_s : prof_d.c_str();
++        std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
++        bool read = false;
++        if (std::FILE* f = std::fopen(prof, "rb")) {
++            std::fseek(f, 0, SEEK_END);
++            read = std::ftell(f) == (long) (cnt.size() * sizeof(unsigned));
++            std::fseek(f, 0, SEEK_SET);
++            if (read) read = std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size();
++            std::fclose(f);
++        }
++        if (!read) {
++            std::fill(cnt.begin(), cnt.end(), 1u);
++            std::fprintf(stderr, "fnx: %s is not a Nano expert profile (%zu tallies); ranking by bytes alone\n", prof, cnt.size());
++        }
++        double td = 0, tp = 0;
++        for (int i = 0; i < NL * NEXP; ++i) { td += cnt[(size_t) i]; tp += cnt[(size_t) (NL * NEXP + i)]; }
++        std::vector<std::pair<size_t, size_t>> sizes(NL);
++        score.assign((size_t) NL * NEXP, 0.0);
++        for (int l = 0; l < NL; ++l) {
++            const std::string b = "blk." + std::to_string(l) + ".";
++            sizes[(size_t) l] = g.tensors().count(b + "ffn_up_exps.weight")
++                                     ? std::pair<size_t, size_t>{g.t(b + "ffn_up_exps.weight").nbytes / NEXP,
++                                                                 g.t(b + "ffn_down_exps.weight").nbytes / NEXP}
++                                     : std::pair<size_t, size_t>{0, 0};
++            const double bytes = (double) sizes[(size_t) l].first + (double) sizes[(size_t) l].second;
++            for (int e = 0; e < NEXP; ++e) {
++                const size_t i = (size_t) l * NEXP + e;
++                score[i] = bytes > 0 ? (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes : 0.0;
++            }
++        }
++        // hottest first (ties keep layer, then expert order: the same plan on every run);
++        // verify uniform per-card expert strides across MoE layers (required for global VRAM/RAM pool)
++        size_t up_stride = 0, dn_stride = 0;
++        std::vector<int> order;
++        for (int l = 0; l < NL; ++l) {
++            if (!sizes[(size_t) l].first) continue;
++            const size_t us = sizes[(size_t) l].first / NCARD, ds = sizes[(size_t) l].second / NCARD;
++            if (!up_stride) { up_stride = us; dn_stride = ds; }
++            else if (us != up_stride || ds != dn_stride)
++                throw std::runtime_error("fnx: nano tier: expert strides differ between layers");
++            for (int e = 0; e < NEXP; ++e) order.push_back(l * NEXP + e);
++        }
++        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] > score[(size_t) b]; });
++
++        const size_t slot_bytes = up_stride + dn_stride;
++        const double budget = gib * (double) (1ull << 30);
++        const int max_keep = (int) std::min<size_t>(order.size(), (size_t) (budget / (double) slot_bytes));
++        if (max_keep < MAXT * TOPK)
++            throw std::runtime_error("fnx: FNX_NANO_TIER_VRAM_GIB is too small: need at least " +
++                                     std::to_string(MAXT * TOPK) + " slots (" +
++                                     std::to_string((double) (MAXT * TOPK) * (double) slot_bytes / (double) (1ull << 30)) + " GiB/card)");
++
++        // Pick top max_keep experts for Tier 1 VRAM, then assign global slot ids grouped by layer
++        // so load_layer_nano uploads each layer's initial Tier 1 subset in one contiguous memcpy.
++        // Zero-score filler starts at ref=0; scored initial VRAM experts start at ref=1 (and once
++        // touched at runtime, resolve_picks_dynamic protects used unbacked slots from HDD eviction
++        // while freely reclaiming unused initial slots).
++        std::vector<char> in_vram((size_t) NL * NEXP, 0);
++        for (int k = 0; k < max_keep; ++k) in_vram[(size_t) order[(size_t) k]] = 1;
++
++        auto pool = std::make_shared<NanoTierPool>();
++        pool->n_slots = max_keep;
++        pool->up_stride = up_stride;
++        pool->dn_stride = dn_stride;
++        pool->slot_bytes = slot_bytes;
++        pool->slot_of.assign((size_t) NL * NEXP, -1);
++        pool->owner.assign((size_t) max_keep, -1);
++        pool->ref.assign((size_t) max_keep, 0);
++        pool->pin_stamp.assign((size_t) max_keep, 0);
++        pool->init_vram_base.assign(NL, 0);
++        pool->init_vram_cnt.assign(NL, 0);
++        nano_exp_slot.assign(NL, std::vector<int>(NEXP, -1));
++
++        int gslot = 0;
++        for (int l = 0; l < NL; ++l) {
++            pool->init_vram_base[(size_t) l] = gslot;
++            int cnt_l = 0;
++            if (sizes[(size_t) l].first) {
++                for (int e = 0; e < NEXP; ++e) {
++                    const int gid = l * NEXP + e;
++                    if (!in_vram[(size_t) gid]) continue;
++                    nano_exp_slot[(size_t) l][(size_t) e] = gslot;
++                    pool->slot_of[(size_t) gid] = gslot;
++                    pool->owner[(size_t) gslot] = gid;
++                    pool->ref[(size_t) gslot] = score[(size_t) gid] > 0.0 ? 1 : 0;
++                    ++gslot;
++                    ++cnt_l;
++                }
++            }
++            pool->init_vram_cnt[(size_t) l] = cnt_l;
++        }
++        const int kept = gslot;
++        const double used = (double) kept * (double) slot_bytes;
++
++        // Phase 13 Stage 1: configure VRAM eviction policy (FNX_NANO_TIER_POLICY, default slru)
++        const char* pol_s = std::getenv("FNX_NANO_TIER_POLICY");
++        pool->evict_policy = NanoTierPool::EvictPolicy::TINYLFU_SLRU;
++        const char* pol_name = "slru";
++        if (pol_s && *pol_s) {
++            if (!std::strcmp(pol_s, "clock")) {
++                pool->evict_policy = NanoTierPool::EvictPolicy::CLOCK; pol_name = "clock";
++            } else if (!std::strcmp(pol_s, "clock0")) {
++                pool->evict_policy = NanoTierPool::EvictPolicy::CLOCK0; pol_name = "clock0";
++            } else if (!std::strcmp(pol_s, "pin_lru")) {
++                pool->evict_policy = NanoTierPool::EvictPolicy::PIN_LRU; pol_name = "pin_lru";
++            } else if (!std::strcmp(pol_s, "slru")) {
++                pool->evict_policy = NanoTierPool::EvictPolicy::TINYLFU_SLRU; pol_name = "slru";
++            } else if (!std::strcmp(pol_s, "lrfu")) {
++                pool->evict_policy = NanoTierPool::EvictPolicy::LRFU; pol_name = "lrfu";
++            } else {
++                throw std::runtime_error(std::string("fnx: FNX_NANO_TIER_POLICY: clock|clock0|pin_lru|slru|lrfu, not '") + pol_s + "'");
++            }
++        }
++        if (const char* v = std::getenv("FNX_NANO_TIER_PIN_PCT")) {
++            pool->pin_pct = std::max(0, std::min(99, std::atoi(v)));
++        }
++        if (const char* v = std::getenv("FNX_NANO_TIER_PROT_PCT")) {
++            pool->slru_prot_pct = std::max(0, std::min(95, std::atoi(v)));
++        }
++        if (const char* v = std::getenv("FNX_NANO_TIER_DECAY")) {
++            pool->freq_decay_toks = std::max(0, std::atoi(v));
++        }
++        if (const char* v = std::getenv("FNX_NANO_TIER_LRFU_LAM")) {
++            const double lam = std::atof(v);
++            if (lam > 0.1 && lam <= 1.0) pool->lrfu_lam = lam;
++        }
++        pool->q_id.assign((size_t) max_keep, 0);
++        pool->lru_prev.assign((size_t) max_keep, -1);
++        pool->lru_next.assign((size_t) max_keep, -1);
++        pool->g_freq.assign((size_t) NL * NEXP, 0);
++        pool->lrfu_crf.assign((size_t) NL * NEXP, 0.0f);
++        pool->lrfu_last.assign((size_t) NL * NEXP, 0u);
++        if (pool->evict_policy == NanoTierPool::EvictPolicy::PIN_LRU) {
++            const int n_pin = (int) ((long long) max_keep * pool->pin_pct / 100);
++            // Push coldest-first so hotter dynamic experts sit near MRU
++            for (int k = max_keep - 1; k >= 0; --k) {
++                const int gs = pool->slot_of[(size_t) order[(size_t) k]];
++                if (k < n_pin) pool->q_id[(size_t) gs] = 0;
++                else pool->lru_push_mru(1, gs);
++            }
++            std::fprintf(stderr, "fnx: Nano tier eviction: pin_lru (pinned %d = %d%%, dynamic LRU %d)\n",
++                         n_pin, pool->pin_pct, pool->lru_cnt[1]);
++        } else if (pool->evict_policy == NanoTierPool::EvictPolicy::TINYLFU_SLRU) {
++            pool->prot_cap = (int) ((long long) max_keep * pool->slru_prot_pct / 100);
++            for (int k = max_keep - 1; k >= 0; --k) {
++                const int gs = pool->slot_of[(size_t) order[(size_t) k]];
++                if (k < pool->prot_cap) pool->lru_push_mru(2, gs);
++                else pool->lru_push_mru(1, gs);
++            }
++            std::fprintf(stderr, "fnx: Nano tier eviction: slru (prot %d = %d%%, prob %d, decay %d tok)\n",
++                         pool->lru_cnt[2], pool->slru_prot_pct, pool->lru_cnt[1], pool->freq_decay_toks);
++        } else if (pool->evict_policy == NanoTierPool::EvictPolicy::LRFU) {
++            double max_sc = 0.0;
++            for (double s : score) if (s > max_sc) max_sc = s;
++            if (max_sc <= 0.0) max_sc = 1.0;
++            for (int k = 0; k < max_keep; ++k) {
++                const int gid = order[(size_t) k];
++                pool->lrfu_crf[(size_t) gid] = (float) (0.01 * (score[(size_t) gid] / max_sc));
++            }
++            std::fprintf(stderr, "fnx: Nano tier eviction: lrfu (lam=%.4f)\n", pool->lrfu_lam);
++        } else {
++            std::fprintf(stderr, "fnx: Nano tier eviction: %s\n", pol_name);
++        }
++
++        // Tier 2: Pre-sliced contiguous host RAM cache (chunked allocations).
++        // FNX_NANO_TIER_RAM_GIB: "0"/"off" disables, number sets GiB cap, unset auto-sizes from
++        // available RAM minus 10 GiB headroom (for Stager + OS + other jobs).
++        double ram_budget_bytes = 0.0;
++        if (const char* rs = std::getenv("FNX_NANO_TIER_RAM_GIB")) {
++            if (std::strcmp(rs, "off") != 0 && std::strcmp(rs, "0") != 0) {
++                char* rend = nullptr;
++                const double rgib = std::strtod(rs, &rend);
++                if (rend == rs || *rend || rgib < 0)
++                    throw std::runtime_error(std::string("fnx: FNX_NANO_TIER_RAM_GIB: GiB (>=0) or off, not '") + rs + "'");
++                ram_budget_bytes = rgib * (double) (1ull << 30);
++            }
++        } else {
++            const long avail_mib = nano_avail_ram_mib();
++            const long headroom_mib = 10240;   // 10 GiB headroom (Stager ahead=2 ~3.4 GiB + OS)
++            if (avail_mib > headroom_mib) ram_budget_bytes = (double) (avail_mib - headroom_mib) * 1048576.0;
++        }
++        const size_t ram_slot_bytes = (size_t) NCARD * slot_bytes;
++        const int want_ram = (int) std::min<size_t>(order.size(), (size_t) (ram_budget_bytes / (double) ram_slot_bytes));
++        const int want_chunks = (want_ram + NanoTierPool::RAM_CHUNK - 1) / NanoTierPool::RAM_CHUNK;
++        const size_t chunk_bytes = (size_t) NanoTierPool::RAM_CHUNK * ram_slot_bytes;
++        // Phase 12: register Tier 2 chunks as pinned host memory so the stager can DMA
++        // straight out of Tier 2 instead of memcpy-ing every miss through a small bounce
++        // buffer first. Budget: FNX_NANO_TIER_RAM_PIN_GIB (GiB, default 32; 0 disables).
++        // Chunks are filled hottest-first below, so a partial budget still covers the hot
++        // majority of RAM hits; unregistered chunks keep the bounce-buffer path.
++        double pin_budget = 32.0 * (double) (1ull << 30);
++        if (const char* ps = std::getenv("FNX_NANO_TIER_RAM_PIN_GIB")) {
++            char* pend = nullptr;
++            const double pgib = std::strtod(ps, &pend);
++            if (pend == ps || *pend || pgib < 0)
++                throw std::runtime_error(std::string("fnx: FNX_NANO_TIER_RAM_PIN_GIB: GiB (>=0), not '") + ps + "'");
++            pin_budget = pgib * (double) (1ull << 30);
++        }
++        size_t pin_used = 0;
++        for (int ch = 0; ch < want_chunks; ++ch) {
++            uint8_t* p = (uint8_t*) std::malloc(chunk_bytes);
++            if (!p) break;
++            pool->ram_chunks.push_back(p);
++            char pinned = 0;
++            if ((double) pin_used + (double) chunk_bytes <= pin_budget &&
++                cudaHostRegister(p, chunk_bytes, cudaHostRegisterPortable) == cudaSuccess) {
++                pinned = 1;
++                pin_used += chunk_bytes;
++            }
++            pool->ram_pinned.push_back(pinned);
++        }
++        std::fprintf(stderr, "fnx: Nano tier RAM pin: %zu of %zu chunks registered (%.2f GiB) for direct DMA\n",
++                     [&] { size_t n = 0; for (char f : pool->ram_pinned) n += f ? 1 : 0; return n; }(),
++                     pool->ram_chunks.size(), (double) pin_used / (double) (1ull << 30));
++        pool->ram_slots = std::min(want_ram, (int) pool->ram_chunks.size() * NanoTierPool::RAM_CHUNK);
++        pool->ram_slot_of.assign((size_t) NL * NEXP, -1);
++        pool->ram_owner.assign((size_t) pool->ram_slots, -1);
++        pool->ram_ref.assign((size_t) pool->ram_slots, 0);
++        pool->ram_pin_stamp.assign((size_t) pool->ram_slots, 0);
++        pool->init_ram_slot.assign(NL, std::vector<int>(NEXP, -1));
++        // Exclusive Tier 2 RAM maximizes total unique VRAM+RAM coverage (hottest non-VRAM experts
++        // first; coldest Tier 1 experts only if RAM budget exceeds remaining non-VRAM experts).
++        int rslot = 0;
++        for (int k = max_keep; k < (int) order.size() && rslot < pool->ram_slots; ++k) {
++            const int gid = order[(size_t) k];
++            pool->ram_slot_of[(size_t) gid] = rslot;
++            pool->ram_owner[(size_t) rslot] = gid;
++            pool->ram_ref[(size_t) rslot] = score[(size_t) gid] > 0.0 ? 1 : 0;
++            pool->init_ram_slot[(size_t) (gid / NEXP)][(size_t) (gid % NEXP)] = rslot;
++            ++rslot;
++        }
++        for (int k = max_keep - 1; k >= 0 && rslot < pool->ram_slots; --k) {
++            const int gid = order[(size_t) k];
++            pool->ram_slot_of[(size_t) gid] = rslot;
++            pool->ram_owner[(size_t) rslot] = gid;
++            pool->ram_ref[(size_t) rslot] = 0;
++            pool->init_ram_slot[(size_t) (gid / NEXP)][(size_t) (gid % NEXP)] = rslot;
++            ++rslot;
++        }
++
++        nano_pool = std::move(pool);
++        nano_tier = true;
++        nano_tier_gib = gib;
++        arena = false;
++        std::fprintf(stderr, "fnx: Nano tier plan: %d of %d routed experts in %.2f GiB of each card's VRAM (dynamic cache) + %d in %.2f GiB RAM, ranked by %s; the rest staged from the file\n",
++                     kept, NL * NEXP, used / (double) (1ull << 30), nano_pool->ram_slots,
++                     (double) nano_pool->ram_slots * (double) ram_slot_bytes / (double) (1ull << 30), prof);
++        return;
++    }
++#endif
+     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
+     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
+     // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache
+@@ -1539,9 +2179,27 @@ void Model::choose_residency() {
+         std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
+         {
+             std::FILE* f = std::fopen(prof, "rb");
++#if FNX_NANO
++            // no usage profile exists for Nano yet (the bundled expert-routes.bin is Flash-Next's, 48
++            // layers): a file that is not exactly Nano's tally count is not read at all, and the
++            // ranking falls back to uniform tallies (score by bytes alone) instead of stopping
++            bool read = false;
++            if (f) {
++                std::fseek(f, 0, SEEK_END);
++                read = std::ftell(f) == (long) (cnt.size() * sizeof(unsigned));
++                std::fseek(f, 0, SEEK_SET);
++                if (read) read = std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size();
++            }
++            if (!read) {
++                std::fill(cnt.begin(), cnt.end(), 1u);
++                std::fprintf(stderr, "fnx: %s is not a Nano expert profile (%zu tallies); ranking by bytes alone\n", prof,
++                             cnt.size());
++            }
++#else
+             if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
+                 throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
+-            std::fclose(f);
++#endif
++            if (f) std::fclose(f);
+         }
+         // decode and prompt picks weighted equally (each kind's share of its total), per byte; the coldest go to RAM
+         double td = 0, tp = 0;
+@@ -1551,12 +2209,23 @@ void Model::choose_residency() {
+         score.assign((size_t) NL * NEXP, 0.0);
+         for (int l = 0; l < NL; ++l) {
+             const std::string b = "blk." + std::to_string(l) + ".";
++#if FNX_NANO
++            // Nano's routed experts are one up matrix (no gate half to add), and only the MoE blocks
++            // hold any: the rest size zero, and score zero below (no bytes to rank by)
++            sizes[(size_t) l] = g.tensors().count(b + "ffn_up_exps.weight")
++                                     ? std::pair<size_t, size_t>{g.t(b + "ffn_up_exps.weight").nbytes / NEXP,
++                                                                 g.t(b + "ffn_down_exps.weight").nbytes / NEXP}
++                                     : std::pair<size_t, size_t>{0, 0};
++#else
+             sizes[(size_t) l] = {(g.t(b + "ffn_gate_exps.weight").nbytes + g.t(b + "ffn_up_exps.weight").nbytes) / NEXP,
+                                 g.t(b + "ffn_down_exps.weight").nbytes / NEXP};
++#endif
+             bytes[(size_t) l] = (double) sizes[(size_t) l].first + sizes[(size_t) l].second;
+             for (int e = 0; e < NEXP; ++e) {
+                 const size_t i = (size_t) l * NEXP + e;
+-                score[i] = (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes[(size_t) l];
++                score[i] = bytes[(size_t) l] > 0
++                               ? (cnt[i] / std::max(1.0, td) + cnt[(size_t) NL * NEXP + i] / std::max(1.0, tp)) / bytes[(size_t) l]
++                               : 0.0;
+             }
+         }
+         auto plan = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra);
+@@ -1652,7 +2321,14 @@ void card_fields(CardW& c, F f) {
+     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+-#if !FNX_27B   // the 27B has no holder (plain loads only)
++#if FNX_QWEN4
++// ExpertCache::pool_of has 40 layer entries, eight fewer than Flash-Next.
++static_assert(sizeof(CardW) == 864, "Qwen4 CardW changed: update card_fields and this size");
++#elif FNX_NANO
++// ExpertCache::pool_of has 40 layer entries, eight fewer than Flash-Next (measured with cardw_probe, phase 3;
++// card_fields is shape-independent: the PLE fields stay in it, null on every Nano card)
++static_assert(sizeof(CardW) == 872, "Nano CardW changed: update card_fields and this size");
++#elif !FNX_27B   // the 27B has no holder (plain loads only)
+ static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+ // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
+@@ -1660,20 +2336,34 @@ template <typename F>
+ void card_ptrs(CardW& c, F f) {
+     auto q8 = [&](Q8S& s) { f(s.q), f(s.d); };
+     auto dw = [&](DW& d) { f(d.p), q8(d.s), f(d.ep); };
+-    f(c.vmap), f(c.head_norm), q8(c.head_down), q8(c.head_up), dw(c.out), dw(c.ple_key), dw(c.ple_value), f(c.ple_norm_key),
++    f(c.vmap), f(c.head_norm),
++#if FNX_NANO
++        f(c.head_read),
++#endif
++        q8(c.head_down), q8(c.head_up), dw(c.out), dw(c.ple_key), dw(c.ple_value), f(c.ple_norm_key),
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv);
+     for (LayerW& w : c.L) {
+         for (int h = 0; h < 2; ++h) f(w.hc_norm[h]), q8(w.hc_down[h]), q8(w.hc_up[h]), f(w.hc_inj[h]);
++#if FNX_NANO
++        for (int h = 0; h < 2; ++h) f(w.hc_read[h]), f(w.hc_mix[h]), f(w.hc_write[h]);
++#endif
+         f(w.router), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
+             f(w.dt_bias), f(w.ssm_norm);
+         dw(w.wq), dw(w.wk), dw(w.wv), dw(w.wo), f(w.q_norm), f(w.k_norm), f(w.idx_wq), f(w.idx_wk), dw(w.idx_qk), f(w.idx_qn),
+             f(w.idx_kn);
++#if FNX_NANO
++        f(w.attn_norm), dw(w.attn_gate), dw(w.ssm_alpha), dw(w.ssm_beta), dw(w.idx_qb), dw(w.idx_k), dw(w.idx_proj),
++            f(w.idx_qn_b), f(w.idx_kn_b), f(w.ffn_norm), f(w.hc_moe_read), f(w.gate_inp), f(w.gate_inp_f16), f(w.exp_probs_b),
++            dw(w.latent_down), dw(w.latent_up), f(w.routed_norm), f(w.pre_exp_norm), dw(w.ffn_up), dw(w.ffn_down);
++#endif
+         dw(w.gu_e), dw(w.down_e), dw(w.sh_gu), dw(w.sh_down);
+     }
+     for (const char*& p : c.ec_host_gu) f(p);
+     for (const char*& p : c.ec_host_dn) f(p);
+ }
+-#if !FNX_27B
++#if FNX_NANO
++static_assert(sizeof(LayerW) == 1640, "Nano LayerW changed: put its new addresses in card_ptrs, then update this size");
++#elif !FNX_27B
+ static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+ #endif
+ }  // namespace
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index b41038c..6e8db49 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -24,6 +25,16 @@ constexpr int NCARD = FNX_NCARD;
+ #ifndef FNX_27B
+ #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+ #endif
++// Opt-in third and fourth geometries. Legacy builds need no new definition.
++#ifndef FNX_QWEN4
++#define FNX_QWEN4 0
++#endif
++#ifndef FNX_NANO
++#define FNX_NANO 0
++#endif
++#if (FNX_27B && FNX_QWEN4) || (FNX_27B && FNX_NANO) || (FNX_QWEN4 && FNX_NANO)
++#error "select only one model geometry"
++#endif
+ #if FNX_27B
+ constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+@@ -34,6 +45,25 @@ constexpr int FFD = 17408;                             // the dense FFN's width
+ constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
+ constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+ constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
++#elif FNX_QWEN4
++// Measured from Qwen4-35B-A3B UD-IQ3_XXS GGUF metadata and tensor dimensions.
++// block_count=41 includes nextn_predict_layers=1: the trunk has 40 layers.
++constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
++constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
++constexpr int NKH = 16, NVH = 32, HS = 128;
++constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64;
++#elif FNX_NANO
++// Measured from the Mistral 5 Nano (nemochonk) IQ2_XXS GGUF: params.json, the file's own metadata and tensor
++// dimensions, and llama.cpp's nemochonk.cpp agree on every number (phase 1). block_count=40 is the whole trunk
++// (this GGUF carries no MTP block): every block holds one attention sublayer, GDP in 32 blocks and DSA in 8,
++// and 32 of them also hold an FFN sublayer, the latent MoE in 28 and a dense FFN in 4. Nano's hyper-connections
++// have no low-rank down/up projection (read and write are [HC] vectors, the mix is [HC][HC]), so LR names that
++// width here, not a projection rank. The GGUF names no rope.dimension_count, so the DSA rotary spans the head dim.
++constexpr int N = 3072, HC = 3, D = N * HC, LR = 3;
++constexpr int NL = 40, NEXP = 512, TOPK = 10, FF = 4096, FF_SH = 4096;
++constexpr int NKH = 24, NVH = 24, HS = 128;              // GDP: key heads, value heads (time_step_rank), state size
++constexpr int NQH = 16, NKVH = 1, HD = 256, NROT = 256;  // DSA: one KV head (MQA), key/value length 256
++constexpr int FFD = 12288;                               // the dense FFN's width
+ #else
+ constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+@@ -50,7 +80,17 @@ constexpr int EXPERT_WINDOW_SLOTS = 2 * MAXT * TOPK;
+ constexpr int QSA_KEY = 128;
+ constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
+ constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
++#if FNX_QWEN4
++constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
++#elif FNX_NANO
++// Nano has no PLE: no per_layer_token_embd tensor and no ple.* metadata. Zeroed so no other model's values
++// leak in, and PLE_LAYER is -1, not 0: load_card loads the PLE tensors on the one layer equal to it, and no
++// Nano layer is one. The constructor's PLE path is Nano-branched in model.cpp (phase 3), so nothing reads
++// the zeroed counts either.
++constexpr int PLE_LAYER = -1, PLE_ORDERS = 0, PLE_HEADS = 0, PLE_DIM = 0;
++#else
+ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
++#endif
+ 
+ }  // namespace fnx
+ 
+@@ -123,6 +163,35 @@ struct LayerW {
+     Q8S hc_down[2];                    // [LR][D]
+     Q8S hc_up[2];                      // [D][LR]
+     uint16_t* hc_inj[2] = {};          // bf16 [HC][D]
++#if FNX_NANO
++    // Nano's hyper-connections take a read / mix / write triple instead (phase 4): read and write are
++    // [HC] f32 vectors, mix is [HC][HC] f16, kept in its file bits (no bf16 conversion)
++    const float* hc_read[2] = {};      // attn, ffn: [HC]
++    const uint16_t* hc_mix[2] = {};    // [HC][HC] f16
++    const float* hc_write[2] = {};     // [HC]
++    // Nano's own weights (phase 5): nothing in this GGUF is fused, so each tensor is recorded on its
++    // own, in the file's layout; the kernels that read them land with the execution path. The four
++    // projections of either attention kind share wq / wk / wv / wo above; what follows is the rest.
++    // (attn_norm and ffn_norm are Nano-only names here: the 27B's fields of those names sit in its own
++    // block below and mean its pre-norms)
++    const float* attn_norm = nullptr;  // [N]: the attention sublayer's norm (read with hc_attn_read)
++    DW attn_gate;                      // GDP: attn_gate [N -> GDP inner], this card's value heads' rows
++    DW ssm_alpha, ssm_beta;            // GDP: Q8_0 [N -> NKH] and [N -> NVH * 3], this card's heads' rows
++    DW idx_qb, idx_k, idx_proj;        // DSA indexer: Q8_0 attn_q_b [N -> QSA_HEADS * QSA_KEY], attn_k
++                                       // [N -> QSA_KEY], proj [N -> QSA_HEADS]; whole on every card.
++                                       // Its LayerNorm pairs are idx_qn / idx_kn above with these biases
++    const float* idx_qn_b = nullptr;   // [N]
++    const float* idx_kn_b = nullptr;   // [QSA_KEY]
++    const float* ffn_norm = nullptr;   // [N]: MoE and dense blocks (read with hc_ffn_read)
++    const float* hc_moe_read = nullptr;   // [HC]: MoE blocks only, the routed path's stream read
++    float* gate_inp = nullptr;            // MoE: f32 [N][NEXP] as stored (the router reads `routed`)
++    uint16_t* gate_inp_f16 = nullptr;     // Phase 15: f16 [N][NEXP] router weights (halves bandwidth & frees 84 MiB VRAM)
++    const float* exp_probs_b = nullptr;   // MoE: [NEXP]
++    DW latent_down, latent_up;            // MoE: Q8_0 [N -> 768] and [768 -> N], whole on every card
++    const float* routed_norm = nullptr;   // MoE: [768]
++    const float* pre_exp_norm = nullptr;  // MoE: [N], the norm on the hc_moe_read shortcut
++    DW ffn_up, ffn_down;                  // dense blocks: Q8_0 [N -> FFD] and [FFD -> N], whole
++#endif
+     float* router = nullptr;           // f32 [NEXP + 1][N]: the router's rows, then the shared expert's gate
+     // recurrent slice: this card's key heads and their value heads
+     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]
+@@ -185,6 +254,9 @@ struct CardW {
+     int v0 = 0, v1 = 0;
+     std::vector<LayerW> L;
+     const float* head_norm = nullptr;
++#if FNX_NANO
++    const float* head_read = nullptr;   // [HC]: the head's stream read (no down/up pair on Nano)
++#endif
+     Q8S head_down, head_up;
+     DW out;                            // output head rows [v0, v1)
+     // PLE layer weights (copied)
+@@ -237,6 +309,92 @@ struct Store;
+ // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
+ // here by this process's settings)
+ enum class Load { PLAIN, HOLD, ATTACH };
++#if FNX_NANO
++// Dynamic 3-tier routed-expert pool for Nano (phase 9):
++// - Tier 1 (VRAM): global CLOCK cache of n_slots experts per card strictly within FNX_NANO_TIER_VRAM_GIB;
++//   each slot stores contiguous [up | down] for that card's FF slice (no separate stage_up/stage_dn).
++// - Tier 2 (RAM): pre-sliced contiguous host RAM cache (chunked allocations) filled during load from
++//   Stager's already-read buffers, plus dynamic promotion of Tier 3 misses so no expert faults from
++//   disk twice.
++// - Tier 3 (File): GGUF mapping fallback for any cold expert outside Tier 1 + Tier 2.
++struct NanoTierPool {
++    static constexpr int RAM_CHUNK = 64;   // experts per host RAM allocation chunk
++    int n_slots = 0;                       // Tier 1 VRAM slots per card
++    size_t up_stride = 0;                  // per-card up slice bytes
++    size_t dn_stride = 0;                  // per-card down slice bytes
++    size_t slot_bytes = 0;                 // up_stride + dn_stride
++    char* vram[NCARD] = {};                // per-card Tier 1 pool [n_slots * slot_bytes]
++    int dev[NCARD] = {};
++    // Tier 1 dynamic CLOCK state (shared deterministically across all cards)
++    std::vector<int> slot_of;              // [NL * NEXP] -> 0..n_slots-1, or -1
++    std::vector<int> owner;                // [n_slots] -> gid (l * NEXP + e), or -1
++    std::vector<uint8_t> ref;              // [n_slots] -> 2-bit saturating CLOCK counter (0..3)
++    std::vector<uint32_t> pin_stamp;       // [n_slots] -> cur_stamp while pinned by current layer
++    uint32_t cur_stamp = 0;
++    int clock_hand = 0;
++    // Phase 13 Stage 1: pluggable VRAM eviction policy (FNX_NANO_TIER_POLICY)
++    enum class EvictPolicy { CLOCK, CLOCK0, PIN_LRU, TINYLFU_SLRU, LRFU };
++    EvictPolicy evict_policy = EvictPolicy::CLOCK;
++    int pin_pct = 75;                      // PIN_LRU: % of VRAM slots statically pinned from profile
++    int slru_prot_pct = 80;                // TINYLFU_SLRU: % of VRAM slots in Protected LRU
++    int freq_decay_toks = 64;              // TINYLFU_SLRU: halve global freq every N decode tokens (0 = off)
++    double lrfu_lam = 0.99;                // LRFU: per-token exponential decay factor
++    std::vector<uint8_t> q_id;             // [n_slots] -> 0: static pin, 1: probation/dyn LRU, 2: protected LRU
++    std::vector<int> lru_prev;             // [n_slots] -> toward head (MRU), -1 if head
++    std::vector<int> lru_next;             // [n_slots] -> toward tail (LRU), -1 if tail
++    int lru_head[3] = {-1, -1, -1};        // MRU end
++    int lru_tail[3] = {-1, -1, -1};        // LRU end
++    int lru_cnt[3] = {0, 0, 0};
++    int prot_cap = 0;
++    std::vector<uint16_t> g_freq;          // [NL * NEXP]: decaying global session frequency
++    std::vector<float> lrfu_crf;           // [NL * NEXP]: LRFU rescaled score
++    std::vector<uint32_t> lrfu_last;       // [NL * NEXP]: last access step (tie-breaker)
++    uint32_t lrfu_step = 0;
++    int evict_tok_cnt = 0;
++    int lrfu_tok_rel = 0;
++    void lru_remove(int s) {
++        const uint8_t q = q_id[(size_t) s];
++        const int p = lru_prev[(size_t) s], n = lru_next[(size_t) s];
++        if (p >= 0) lru_next[(size_t) p] = n; else lru_head[q] = n;
++        if (n >= 0) lru_prev[(size_t) n] = p; else lru_tail[q] = p;
++        lru_prev[(size_t) s] = lru_next[(size_t) s] = -1;
++        --lru_cnt[q];
++    }
++    void lru_push_mru(uint8_t q, int s) {
++        lru_prev[(size_t) s] = -1;
++        lru_next[(size_t) s] = lru_head[q];
++        if (lru_head[q] >= 0) lru_prev[(size_t) lru_head[q]] = s; else lru_tail[q] = s;
++        lru_head[q] = s;
++        q_id[(size_t) s] = q;
++        ++lru_cnt[q];
++    }
++    // Per-layer initial VRAM slot base and count (slots grouped by layer for contiguous load upload)
++    std::vector<int> init_vram_base;       // [NL]
++    std::vector<int> init_vram_cnt;        // [NL]
++    // Tier 2 host RAM pool: each slot holds NCARD contiguous per-card blobs of slot_bytes
++    int ram_slots = 0;
++    std::vector<uint8_t*> ram_chunks;
++    std::vector<char> ram_pinned;              // [chunk] -> 1 if cudaHostRegister succeeded (phase 12: direct-DMA eligible)
++    bool ram_direct(int rslot) const {
++        return !ram_pinned.empty() && ram_pinned[(size_t) (rslot / RAM_CHUNK)] != 0;
++    }
++    std::vector<int> ram_slot_of;          // [NL * NEXP] -> 0..ram_slots-1, or -1
++    std::vector<int> ram_owner;            // [ram_slots] -> gid, or -1
++    std::vector<uint8_t> ram_ref;          // [ram_slots] -> CLOCK reference bit
++    std::vector<uint32_t> ram_pin_stamp;   // [ram_slots] -> cur_stamp while pinned by current layer
++    int ram_hand = 0;
++    std::vector<std::vector<int>> init_ram_slot;   // [NL][NEXP] -> initial RAM slot or -1
++
++    uint8_t* ram_ptr(int rslot, int card) const {
++        const size_t per_slot = (size_t) NCARD * slot_bytes;
++        return ram_chunks[(size_t) (rslot / RAM_CHUNK)] +
++               (size_t) (rslot % RAM_CHUNK) * per_slot +
++               (size_t) card * slot_bytes;
++    }
++    ~NanoTierPool();
++};
++#endif
++
+ struct Model {
+     Gguf g;
+     std::vector<CardW> cards;
+@@ -246,6 +404,9 @@ struct Model {
+     int64_t ple_eos = 0;
+     int64_t ple_image = 0;   // what the PLE n-grams read for an image cell (the 27B: its image-pad token)
+     float eps = 1e-6f, rope_base = 1e7f;
++#if FNX_NANO
++    float eps_ln = 1e-6f;   // attention.layer_norm_epsilon: the plain LayerNorms (the DSA indexer's)
++#endif
+     int ctx_train = 0;   // the GGUF's context_length: the longest context the engine takes unscaled, and YaRN's n_ctx_orig
+     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
+     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
+@@ -259,6 +420,15 @@ struct Model {
+     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
+     bool arena = false;
+     std::vector<double> score;           // [NL * NEXP]
++#if FNX_NANO
++    // the plain trunk's tiered expert placement (FNX_NANO_TIER_VRAM_GIB, phase 8 / phase 9):
++    // dynamic global VRAM CLOCK cache + optional pre-sliced host RAM tier (nano_pool).
++    // nano_exp_slot[l][e] records each expert's initial VRAM slot (or -1) for load_layer_nano.
++    bool nano_tier = false;
++    double nano_tier_gib = 0;   // the per-card VRAM budget the plan was made with
++    std::vector<std::vector<int>> nano_exp_slot;
++    std::shared_ptr<NanoTierPool> nano_pool;
++#endif
+     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
+     void choose_residency();
+diff --git a/engine/src/split/src/moe.cuh b/engine/src/split/src/moe.cuh
+index b3837cb..186d43f 100644
+--- a/engine/src/split/src/moe.cuh
++++ b/engine/src/split/src/moe.cuh
+@@ -275,6 +275,14 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
+ // jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory; thread (row, u) then dots its 32-column unit u of the
+ // row with each token's h, and the block sums a row's units into out row jb.out[j]
+ constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;   // DN_MAXB: ffs / 32 on any card
++// pairs per pass through k_moe_down_big: MAXT, except Nano, whose DN_MAXB of 64 (FF 4096 over two
++// cards) sizes its hq and part at 53,776 shared bytes against the 49,152 a block may use; half the
++// batch is 27,152 and the pass count doubles, the pairs and their order unchanged
++constexpr int DN_BIGT = FNX_NANO ? MAXT / 2 : MAXT;
++// pairs of k_moe_down staged in shared memory at once: all MAXT while DN_MAXB <= 64 (the
++// footprint the shared limit was sized against); when one card holds more of the FF
++// (NCARD=1: DN_MAXB = 128) MAXT pairs no longer fit, so the kernel stages fewer at a time
++constexpr int DN_HQ_CHUNK = DN_MAXB > 64 ? MAXT * 64 / DN_MAXB : MAXT;
+ 
+ // every pair's h for k_moe_down, made once by k_moe_h (each of the ~70 down blocks of a job made its own). One MoE runs at
+ // a time on a card (its window's stream), so one buffer per card
+@@ -302,45 +310,51 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
+     const int ji = blockIdx.y;
+     if (ji >= *njobs) return;
+     __shared__ Job jb;
+-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
++    __shared__ block_q8_1 hq[DN_HQ_CHUNK][DN_MAXB];
+     extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
+     float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
+     if (threadIdx.x == 0) jb = jobs[ji];
+     __syncthreads();
+     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
+-    if constexpr (PRE) {
+-        static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
+-        for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
+-            const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
+-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&g_moe_hq[jb.y[j]][b])[q % 9];
+-        }
+-    } else {
+-        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+-            const int j = q / nb, b = q % nb;
+-            const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
+-            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+-            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+-            const float d = amax / 127.0f;
+-            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+-        }
+-    }
+-    __syncthreads();
+     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
+     const int row = blockIdx.x * rpb + r;
+     const bool live = r < rpb && row < w.nrows;
+-    if (live) {
+-        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+-        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+-    }
+-    __syncthreads();
+-    for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+-        const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+-        if (orow >= w.nrows) continue;
+-        float s = 0.f;
+-        for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+-        out[(size_t) jb.out[j] * w.nrows + orow] = s;
++    const char* wr = live ? moe_expert(w, jb.w) + (size_t) row * w.row_a : nullptr;
++    // pairs in chunks of DN_HQ_CHUNK: a pair's out rows are complete once its own h is
++    // dotted and reduced, so chunking over pairs changes nothing but the staging footprint
++    for (int j0 = 0; j0 < n; j0 += DN_HQ_CHUNK) {
++        const int nj = min(DN_HQ_CHUNK, n - j0);
++        if constexpr (PRE) {
++            static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
++            for (int q = threadIdx.x; q < nj * nb * 9; q += DN_THREADS) {
++                const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
++                reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&g_moe_hq[jb.y[j0 + j]][b])[q % 9];
++            }
++        } else {
++            const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++            for (int q = warp; q < nj * nb; q += DN_THREADS / 32) {
++                const int j = q / nb, b = q % nb;
++                const float* g = gu + (size_t) jb.y[j0 + j] * 2 * ffs;
++                const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
++                const float amax = wmax(fabsf(xi)), sm = wsum(xi);
++                const float d = amax / 127.0f;
++                hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
++                if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
++            }
++        }
++        __syncthreads();
++        if (live) {
++            for (int j = 0; j < nj; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
++        }
++        __syncthreads();
++        for (int e = threadIdx.x; e < nj * rpb; e += DN_THREADS) {
++            const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
++            if (orow >= w.nrows) continue;
++            float s = 0.f;
++            for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
++            out[(size_t) jb.out[j0 + j] * w.nrows + orow] = s;
++        }
++        __syncthreads();
+     }
+ }
+ 
+@@ -383,8 +397,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
+     const int ji = blockIdx.y;
+     if (ji >= *njobs) return;
+     __shared__ BigJob jb;
+-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+-    __shared__ float part[MAXT][DN_THREADS];
++    __shared__ block_q8_1 hq[DN_BIGT][DN_MAXB];
++    __shared__ float part[DN_BIGT][DN_THREADS];
+     load_bigjob(jb, jobs + ji);
+     const int ffs = w.ncols, nb = ffs / DN_U, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
+@@ -392,8 +406,8 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
+     const bool live = r < rpb && row < w.nrows;
+     const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
+ #pragma unroll 1
+-    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
+-        const int n = min(MAXT, jb.n - b0);
++    for (int b0 = 0; b0 < jb.n; b0 += DN_BIGT) {
++        const int n = min(DN_BIGT, jb.n - b0);
+         for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+             const int j = q / nb, b = q % nb;
+             const float* g = gu + (size_t) jb.y[b0 + j] * 2 * ffs;
+@@ -494,7 +508,7 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
+     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+     const dim3 grid(gx, njobs_max + sd_rows);
+-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, shexp_smem_bytes(t), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+     switch (T) {
+         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
+         FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)
+diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
+index ecf58de..c60aac7 100644
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -26,6 +26,7 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
+ #include "moe_mma.cuh"
+ #include "moe_mma_iq.cuh"
+ 
++#if FNX_ARCH >= 70 || FNX_HIP
+ template <int TYPE>
+ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
+     constexpr size_t sm = mm_smem<MM_BM>();
+@@ -52,16 +53,29 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+     }
+     ck_launch("moe_mma");
+ }
++#endif   // FNX_ARCH >= 70 || FNX_HIP: below that the HMMA path has no Pascal form (see the entry points)
+ }  // namespace
+ void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
++#if FNX_ARCH >= 70 || FNX_HIP
+     moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st);
++#else
++    (void) A, (void) sa, (void) jobs, (void) njobs, (void) njobs_cap, (void) xh, (void) gu, (void) st;
++    throw std::runtime_error("moe_mma: no Pascal (sm_60) expert kernel yet: the tensor-core path is HMMA (sm_70+), "
++                             "and the SIMT grouped-GEMM that replaces it on Pascal is a later phase of the port");
++#endif
+ }
+ void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
+     k_swiglu_h16<<<(unsigned) std::min<size_t>(4096, ((size_t) P * ffs + 255) / 256), 256, 0, (cudaStream_t) st>>>(gu, ffs, P, reinterpret_cast<__half*>(h16));
+     ck_launch("swiglu_h16");
+ }
+ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st) {
++#if FNX_ARCH >= 70 || FNX_HIP
+     moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st);
++#else
++    (void) A, (void) sa, (void) jobs, (void) njobs, (void) njobs_cap, (void) h16, (void) part, (void) st;
++    throw std::runtime_error("moe_mma: no Pascal (sm_60) expert kernel yet: the tensor-core path is HMMA (sm_70+), "
++                             "and the SIMT grouped-GEMM that replaces it on Pascal is a later phase of the port");
++#endif
+ }
+ 
+ }  // namespace fnx
+diff --git a/engine/src/split/src/moe_mma.cuh b/engine/src/split/src/moe_mma.cuh
+index 37212a5..5f395d2 100644
+--- a/engine/src/split/src/moe_mma.cuh
++++ b/engine/src/split/src/moe_mma.cuh
+@@ -300,7 +300,9 @@ constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM
+ template <int TYPE, int BM>
+ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
+                                                         const __half* __restrict__ x, int ldx, float* __restrict__ out) {
++#if !FNX_QWEN4 && !FNX_NANO || FNX_ARCH >= 70 || FNX_HIP
+     using namespace nvcuda;
++#endif
+     constexpr int MM_NT = PF_JOB / 16;   // token tiles of a job
+     constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = MM_NT / WT, NP = BM / MM_PASS, LO = 16 * TT;
+     static_assert(WR * WT == MM_THREADS / 32 && TT * WT == MM_NT && NP * MM_PASS == BM, "warp layout");
+diff --git a/engine/src/split/src/moe_q4k.cuh b/engine/src/split/src/moe_q4k.cuh
+index fa43435..b5e1de2 100644
+--- a/engine/src/split/src/moe_q4k.cuh
++++ b/engine/src/split/src/moe_q4k.cuh
+@@ -133,22 +133,22 @@ void gu_q4k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int
+     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+     const dim3 grid(gx, njobs_max + sd_rows);
+     switch (T) {
+-        case 1: k_moe_gu_q4k<1><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 2: k_moe_gu_q4k<2><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 3: k_moe_gu_q4k<3><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 4: k_moe_gu_q4k<4><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 5: k_moe_gu_q4k<5><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 6: k_moe_gu_q4k<6><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 7: k_moe_gu_q4k<7><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 8: k_moe_gu_q4k<8><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 9: k_moe_gu_q4k<9><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 10: k_moe_gu_q4k<10><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 11: k_moe_gu_q4k<11><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 12: k_moe_gu_q4k<12><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 13: k_moe_gu_q4k<13><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 14: k_moe_gu_q4k<14><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 15: k_moe_gu_q4k<15><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+-        case 16: k_moe_gu_q4k<16><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 1: k_moe_gu_q4k<1><<<grid, Q4K_THREADS, shexp_smem_bytes(1), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 2: k_moe_gu_q4k<2><<<grid, Q4K_THREADS, shexp_smem_bytes(2), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 3: k_moe_gu_q4k<3><<<grid, Q4K_THREADS, shexp_smem_bytes(3), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 4: k_moe_gu_q4k<4><<<grid, Q4K_THREADS, shexp_smem_bytes(4), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 5: k_moe_gu_q4k<5><<<grid, Q4K_THREADS, shexp_smem_bytes(5), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 6: k_moe_gu_q4k<6><<<grid, Q4K_THREADS, shexp_smem_bytes(6), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 7: k_moe_gu_q4k<7><<<grid, Q4K_THREADS, shexp_smem_bytes(7), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 8: k_moe_gu_q4k<8><<<grid, Q4K_THREADS, shexp_smem_bytes(8), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 9: k_moe_gu_q4k<9><<<grid, Q4K_THREADS, shexp_smem_bytes(9), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 10: k_moe_gu_q4k<10><<<grid, Q4K_THREADS, shexp_smem_bytes(10), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 11: k_moe_gu_q4k<11><<<grid, Q4K_THREADS, shexp_smem_bytes(11), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 12: k_moe_gu_q4k<12><<<grid, Q4K_THREADS, shexp_smem_bytes(12), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 13: k_moe_gu_q4k<13><<<grid, Q4K_THREADS, shexp_smem_bytes(13), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 14: k_moe_gu_q4k<14><<<grid, Q4K_THREADS, shexp_smem_bytes(14), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 15: k_moe_gu_q4k<15><<<grid, Q4K_THREADS, shexp_smem_bytes(15), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 16: k_moe_gu_q4k<16><<<grid, Q4K_THREADS, shexp_smem_bytes(16), s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+         default: throw std::runtime_error("moe gate|up q4_K: T out of range");
+     }
+ }
+diff --git a/engine/src/split/src/pf_pick.hpp b/engine/src/split/src/pf_pick.hpp
+index 001f28f..4d97bb9 100644
+--- a/engine/src/split/src/pf_pick.hpp
++++ b/engine/src/split/src/pf_pick.hpp
+@@ -11,6 +11,10 @@
+ 
+ #include <cstddef>
+ 
++#ifndef FNX_NANO
++#define FNX_NANO 0
++#endif
++
+ namespace fnx {
+ 
+ struct PfPick {
+@@ -18,8 +22,17 @@ struct PfPick {
+     size_t mib;   // the prompt path's buffers on a card, measured (FNX_PF_TIMING "prefill buffers on card")
+ };
+ 
+-// largest first
++// largest first. Nano's table is its own: its prompt path is a different shape's (D = 9216 of
++// streams, a 16,896-channel conv, an FF of 4096 on latent experts), and the Flash figures sent its
++// pick to 4096 x 2 for a measured 1,112 MiB that is really 2,318 MiB on a card, which is the OOM
++// the port hit at Engine start. Every Nano entry is measured on the P100s (FNX_PF_TIMING,
++// 2026-12-18): 530 MiB at 1024 x 1, 602 at 1024 x 2, 1,027 at 2048 x 1, 1,171 at 2048 x 2, 2,030
++// at 4096 x 1, 2,318 at 4096 x 2, the same on both cards and under both residencies
++#if FNX_NANO
++inline constexpr PfPick kPfPicks[] = {{4096, 2, 2318}, {4096, 1, 2030}, {2048, 2, 1171}, {2048, 1, 1027}, {1024, 2, 602}, {1024, 1, 530}};
++#else
+ inline constexpr PfPick kPfPicks[] = {{8192, 4, 4148}, {8192, 2, 3028}, {4096, 4, 1673}, {4096, 2, 1112}};
++#endif
+ 
+ // the largest pick whose buffers fit beside `margin` in `free_min` bytes; the smallest when none does
+ inline PfPick pf_pick(size_t free_min, size_t margin) {
+diff --git a/engine/src/split/src/pf_ring_plan.hpp b/engine/src/split/src/pf_ring_plan.hpp
+index 7589b80..1a1237a 100644
+--- a/engine/src/split/src/pf_ring_plan.hpp
++++ b/engine/src/split/src/pf_ring_plan.hpp
+@@ -41,9 +41,16 @@ constexpr int pf_ring_steps(int n) { return 2 * n - 2 > 4 ? 2 * n - 2 : 4; }
+ // card g's steps; every op's part is in [0, n), hop in [0, n - 1) and step in [0, pf_ring_steps(n)) where it has one, so
+ // pf_ring_run indexes its slots and flags with them unchecked
+ inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
+-    if (n < 2 || g < 0 || g >= n)
+-        throw std::invalid_argument("pf_ring_plan: card " + std::to_string(g) + " of " + std::to_string(n) + " (2 cards at least)");
++    if (n < 1 || g < 0 || g >= n)
++        throw std::invalid_argument("pf_ring_plan: card " + std::to_string(g) + " of " + std::to_string(n));
+     using K = PfRingOp;
++    if (n == 1) {
++        // one card: the chunk sum is the card's own addend, so the plan is pack + out.
++        // (The only n == 1 build today is Nano's, whose prompt path never runs the ring:
++        // Engine::prefill dispatches to nano_prefill first. This exists so the prompt
++        // path's setup, which builds every card's plan unconditionally, can complete.)
++        return std::vector<PfRingOp>{{K::PACK, 0}, {K::OUT}};
++    }
+     auto mod = [n](int v) { return ((v % n) + n) % n; };
+     std::vector<PfRingOp> ops;
+     ops.push_back({K::PACK, g});
+@@ -82,8 +89,9 @@ constexpr int pf_gather_slot(int n, int g, int d) { return ((g - d - 1) % n + n)
+ 
+ // card g's steps with the direct gather: the same reduce-scatter hops, then the finished part goes to every card at once
+ inline std::vector<PfRingOp> pf_ring_plan_direct(int n, int g) {
+-    if (n < 2 || g < 0 || g >= n) throw std::invalid_argument("pf_ring_plan_direct: card " + std::to_string(g) + " of " + std::to_string(n));
++    if (n < 1 || g < 0 || g >= n) throw std::invalid_argument("pf_ring_plan_direct: card " + std::to_string(g) + " of " + std::to_string(n));
+     using K = PfRingOp;
++    if (n == 1) return std::vector<PfRingOp>{{K::PACK, 0}, {K::OUT}};   // see pf_ring_plan
+     auto mod = [n](int v) { return ((v % n) + n) % n; };
+     std::vector<PfRingOp> ops;
+     ops.push_back({K::PACK, g});
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index b9ad76b..eb1fb91 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -299,9 +299,9 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
+ // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
+ // plan: this card's steps (pf_ring_plan.hpp)
+ struct Engine::PfRing {
+-    __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
+-    __half *din[NCARD - 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
+-    __half *nin[NCARD - 1][2], *nag[2];
++    __half *send, *in[(NCARD > 1 ? NCARD - 1 : 1)][2], *ag[2];   // in, ag: host memory, written by the previous card
++    __half *din[(NCARD > 1 ? NCARD - 1 : 1)][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
++    __half *nin[(NCARD > 1 ? NCARD - 1 : 1)][2], *nag[2];
+     unsigned *flags, *nflags;
+     __half* pag[NCARD][2];   // every card's gathered rows and flags (the direct gather writes to all of them)
+     unsigned* pflags[NCARD];
+@@ -1299,6 +1299,10 @@ void Engine::prefill_draft(int C, int set) {
+ 
+ void Engine::prefill(const std::vector<int>& tokens, int after) {
+     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
++#if FNX_NANO
++    nano_prefill(tokens);
++    return;
++#endif
+     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+     if (pf_[0]->seq >= PF_SEQ_RESET) {
+         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
+diff --git a/engine/src/split/src/qsa.cuh b/engine/src/split/src/qsa.cuh
+index ffb5431..b5c66c0 100644
+--- a/engine/src/split/src/qsa.cuh
++++ b/engine/src/split/src/qsa.cuh
+@@ -8,7 +8,16 @@
+ // attention is dense. Every card computes the same selection from the same inputs.
+ namespace {
+ 
+-constexpr int QSA_POOL = 4, QSA_TOP = QSA_TOP_K / QSA_POOL, QSA_DIM = QSA_KEY, QSA_ROT = NROT;
++constexpr int QSA_POOL = 4, QSA_TOP = QSA_TOP_K / QSA_POOL, QSA_DIM = QSA_KEY;
++#if FNX_NANO
++// PROVISIONAL (phase 3; settle in the DSA port): the rotary here is the indexer's, over its 128-wide key --
++// NROT (256) is the main head's span and cannot fit. llama.cpp's nemochonk applies no rotary to the indexer
++// at all, so whether the span is the whole key or none must be decided against a reference before any
++// number out of this path is trusted
++constexpr int QSA_ROT = QSA_KEY;
++#else
++constexpr int QSA_ROT = NROT;
++#endif
+ static_assert(QSA_DIM % 16 == 0 && QSA_ROT <= QSA_DIM && QSA_TOP_K % QSA_POOL == 0,
+               "the score tiles take QSA_DIM in sixteens, the rotary must fit a key, and top_k must divide into whole pools");
+ constexpr int QSA_ROWS = QSA_HEADS * QSA_DIM + QSA_DIM;   // the projection's rows: q (QSA_HEADS heads), then k
+@@ -161,7 +170,9 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q,
+ constexpr int QSC_ROWS = 16, QSC_KEYS = 64, QSC_LD = QSA_DIM + 8, QSC_SLD = 16 + 4;
+ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                       float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+-    using namespace nvcuda;
++#if FNX_ARCH >= 70 || FNX_HIP
++    using namespace nvcuda;   // Pascal's mma.h has no wmma namespace to name; the SIMT path below needs none
++#endif
+     const int t0 = blockIdx.y * QSC_ROWS, j0 = blockIdx.x * QSC_KEYS, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int tl = min(T, t0 + QSC_ROWS) - 1;   // the block's last row sees the most blocks
+     const int nv_max = (*pos0p + tl + 1) / QSA_POOL;
+@@ -183,6 +194,7 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__
+     for (int kk = 0; kk < 2; ++kk) {
+         const int kt = (warp % 2) * 2 + kk, jt = j0 + kt * 16;
+         if (jt >= nv_max) break;
++#if FNX_ARCH >= 70 || FNX_HIP
+         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+         wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+         wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs;
+@@ -196,6 +208,15 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__
+             wmma::mma_sync(fs, fa, fb, fs);
+         }
+         wmma::store_matrix_sync(&st[warp][0][0], fs, QSC_SLD, wmma::mem_row_major);
++#else
++        // Pascal: the same 16 x 16 tile as f32 dots (pascal_compat.cuh), the warp's lanes over
++        // its elements; the keys addressed as the col-major load addresses them (16 blocks
++        // contiguous, never crossing a page), the same st layout
++        for (int e = lane; e < 16 * 16; e += 32) {
++            const int m = e >> 4, n = e & 15;
++            st[warp][m][n] = fnx_qsa_dot_s60(qh[rt * 16 + m], ql[rt * 16 + m], pooled + kvp_block(g, jt) + n * QSA_DIM, QSA_DIM);
++        }
++#endif
+         __syncwarp();
+         // the tile's 4 rows x 16 keys: the heads' relus summed in k_idx_score's order
+         for (int e = lane; e < 4 * 16; e += 32) {
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index bef7416..207b370 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -592,6 +592,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             qs.assign(drafts.size(), Dist{});
+             continue;
+         }
++        if (!e_.has_draft()) {   // no draft layer attached (FNX_NANO: its GGUF has no MTP block): a plain window round
++            drafts.clear(), qs.clear();
++            continue;
++        }
+         Dist q1;
+         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+         if (!speculate) {
+diff --git a/engine/src/split/tools/pf_pick_test.cpp b/engine/src/split/tools/pf_pick_test.cpp
+index 06fe1ba..7eb27a4 100644
+--- a/engine/src/split/tools/pf_pick_test.cpp
++++ b/engine/src/split/tools/pf_pick_test.cpp
+@@ -21,12 +21,21 @@ static void check(bool ok, const std::string& m) {
+ int main() {
+     constexpr size_t MiB = 1ull << 20, GiB = 1ull << 30;
+     const size_t margin = 3 * GiB;
+-    // 1. the table
++    // 1. the table (Nano's build checks Nano's measured table: pf_pick.hpp)
++#if FNX_NANO
++    check(fnx::pf_pick(margin + 2318 * MiB, margin).rows == 4096 && fnx::pf_pick(margin + 2318 * MiB, margin).pass == 2, "4096 x 2 fits exactly");
++    check(fnx::pf_pick(margin + 2317 * MiB, margin).pass == 1 && fnx::pf_pick(margin + 2317 * MiB, margin).rows == 4096, "one MiB short: 4096 x 1");
++    check(fnx::pf_pick(margin + 2029 * MiB, margin).rows == 2048 && fnx::pf_pick(margin + 2029 * MiB, margin).pass == 2, "2048 x 2");
++    check(fnx::pf_pick(margin + 1170 * MiB, margin).rows == 2048 && fnx::pf_pick(margin + 1170 * MiB, margin).pass == 1, "2048 x 1");
++    check(fnx::pf_pick(margin + 1026 * MiB, margin).rows == 1024 && fnx::pf_pick(margin + 1026 * MiB, margin).pass == 2, "1024 x 2");
++    check(fnx::pf_pick(0, margin).rows == 1024 && fnx::pf_pick(0, margin).pass == 1, "nothing fits: the smallest");
++#else
+     check(fnx::pf_pick(margin + 4148 * MiB, margin).rows == 8192 && fnx::pf_pick(margin + 4148 * MiB, margin).pass == 4, "8192 x 4 fits exactly");
+     check(fnx::pf_pick(margin + 4147 * MiB, margin).pass == 2 && fnx::pf_pick(margin + 4147 * MiB, margin).rows == 8192, "one MiB short: 8192 x 2");
+     check(fnx::pf_pick(margin + 3028 * MiB - 1, margin).rows == 4096 && fnx::pf_pick(margin + 3028 * MiB - 1, margin).pass == 4, "4096 x 4");
+     check(fnx::pf_pick(margin + 1673 * MiB - 1, margin).rows == 4096 && fnx::pf_pick(margin + 1673 * MiB - 1, margin).pass == 2, "4096 x 2");
+     check(fnx::pf_pick(0, margin).rows == 4096 && fnx::pf_pick(0, margin).pass == 2, "nothing fits: the smallest");
++#endif
+ 
+     // 2. no arena: no pool, nothing off (the engine read slot_bytes[-1] / n[-1] here before the guard)
+     fnx::ExpertCache off;
+@@ -50,8 +59,19 @@ int main() {
+     const size_t free_now = 20 * GiB;
+     const fnx::PfPick before = fnx::pf_pick(free_now, margin);
+     const fnx::PfPick after = fnx::pf_pick(fnx::pf_free_after_arena(free_now, arena), margin);
++#if FNX_NANO
++    check(before.rows == 4096 && before.pass == 2, "without the reserve the card looks roomy: 4096 x 2");
++    check(after.rows == 4096 && after.pass == 2, "with it: still 4096 x 2 (2,906 MiB left beside the 3 GiB margin)");
++    fnx::ExpertCache big;
++    big.arena_pool = 1;
++    big.n[1] = 14000;
++    big.slot_bytes[1] = 1382400;
++    const fnx::PfPick squeezed = fnx::pf_pick(fnx::pf_free_after_arena(free_now, fnx::pf_arena_unallocated(big, true)), margin);
++    check(squeezed.rows == 1024 && squeezed.pass == 1, "an arena that eats the margin's room: the smallest");
++#else
+     check(before.rows == 8192 && before.pass == 4, "without the reserve the card looks roomy: 8192 x 4");
+     check(after.rows == 4096 && after.pass == 4, "with it: 4096 x 4 (2,906 MiB left beside the 3 GiB margin)");
++#endif
+     check(fnx::pf_free_after_arena(5 * GiB, 6 * GiB) == 0, "an arena larger than the free VRAM: 0, not a wrap");
+ 
+     std::printf("pf_pick_test: %s (%d failures)\n", fails ? "FAILED" : "ok", fails);
+diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
+index 11bf62e..7ecd9eb 100644
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -64,8 +64,16 @@ void say(const std::string& line) {
+ 
+ struct Args {
+     std::string gguf, mtp_dir, draft_vocab;
++#if FNX_QWEN4
++    std::string draft = "none", draft_model;
++    int max_ctx = 4096, K = 1, lookup = 0, batch = 1;
++#elif FNX_NANO
++    std::string draft = "none", draft_model;   // Nano's GGUF carries no MTP block: no draft layer exists to load
++    int max_ctx = 4096, K = 1, lookup = 0, batch = 1;
++#else
+     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
++#endif
+     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
+     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+ };
+@@ -106,12 +114,40 @@ Args parse_args(int argc, char** argv) {
+     }
+     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
++#if FNX_QWEN4
++    if (a.gguf.empty()) throw std::runtime_error("qwen4: --native is required");
++    if (a.draft != "none") throw std::runtime_error("qwen4: only --draft none is implemented; embedded MTP and DFlash2 are not ported");
++    // Session already supports one-row windows with FNX_SPECULATE=0. Its K
++    // argument remains in the valid range; no draft weights are loaded.
++#ifdef _WIN32
++    _putenv_s("FNX_SPECULATE", "0");
++#else
++    ::setenv("FNX_SPECULATE", "0", 1);
++#endif
++#elif FNX_NANO
++    if (a.gguf.empty()) throw std::runtime_error("nano: --native is required");
++    if (a.draft != "none")
++        throw std::runtime_error("nano: only --draft none: this GGUF carries no MTP block (no blk.40) and no draft "
++                                 "weights exist for it, so there is no draft layer to load");
++    // as Qwen4's: one-row windows with FNX_SPECULATE=0; no draft weights are loaded
++#ifdef _WIN32
++    _putenv_s("FNX_SPECULATE", "0");
++#else
++    ::setenv("FNX_SPECULATE", "0", 1);
++#endif
++#else
+     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
++#if !FNX_DF2
++    // no DFlash2 bridge is linked into this build (CMake builds it for Flash-Next geometry only):
++    // say so here rather than leaving the reference to fail at link or load time
++    if (a.draft == "dflash2") throw std::runtime_error("--draft dflash2: no DFlash2 bridge is built into this engine; use --draft mtp");
++#endif
+     if (a.draft == "dflash2") {
+         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
+             throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
+         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
++#endif
+     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+     return a;
+@@ -448,6 +484,12 @@ struct Server {
+     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
+         cache = std::make_shared<fnx::ConvCache>();
+         cache->budget = (size_t) a.cache_mib << 20;
++#if FNX_NANO
++        if (a.batch > 1) {   // the plain Nano trunk is single-sequence: one lane, said out loud
++            std::fprintf(stderr, "sfnx: nano: --batch %d clamped to 1 (the plain trunk is single-sequence)\n", a.batch);
++            a.batch = 1;
++        }
++#endif
+         slots.resize((size_t) a.batch);
+         slots[0].lane = 0;
+         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+@@ -455,7 +497,13 @@ struct Server {
+         for (int i = 1; i < a.batch; ++i) lane_for(i);
+         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
+             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
++#if FNX_NANO
++        // the plain Nano trunk (nano_trunk.cu) captures no window graphs, so there is nothing
++        // to warm: requests run through Engine::verify / prefill's Nano branches directly
++        std::fprintf(stderr, "sfnx: nano: warm_graphs skipped: the plain trunk captures no graphs\n");
++#else
+         e.warm_graphs();
++#endif
+     }
+ 
+     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
+@@ -558,7 +606,15 @@ struct Server {
+         if (v.empty()) return;
+         const char* path = std::getenv("FNX_ROUTE_FILE");
+         const std::string tmp = std::string(path) + ".tmp";
+-        if (!write_u32s(tmp.c_str(), "wb", v) || std::rename(tmp.c_str(), path) != 0) {
++        if (!write_u32s(tmp.c_str(), "wb", v)) {
++            std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
++            count_failed = true;
++            return;
++        }
++#ifdef _WIN32
++        std::remove(path);
++#endif
++        if (std::rename(tmp.c_str(), path) != 0) {
+             std::fprintf(stderr, "sfnx: FNX_ROUTE_FILE: cannot write %s (%s): route counting stopped\n", path, std::strerror(errno));
+             count_failed = true;
+         }
+@@ -1058,6 +1114,7 @@ float half_bits_to_float(uint16_t h) {
+ 
+ // DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight and the embedding of a token (the model's Q8_0 rows, dequantized as
+ // Engine::embed_token does) handed to the bridge, which puts them on the first card
++#if !FNX_QWEN4 && FNX_DF2
+ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+     std::vector<int32_t> vocab;
+     {
+@@ -1090,6 +1147,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+     std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+ }
++#endif
+ 
+ // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
+ // destructors: freeing the conversation cache's pinned memory takes minutes, and the stdin reader thread keeps the
+@@ -1117,20 +1175,41 @@ int main(int argc, char** argv) {
+     const auto t_load = std::chrono::steady_clock::now();
+     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
+     std::optional<fnx::Model> m;
++#if !FNX_QWEN4
+     std::optional<fnx::Mtp> mtp;
++#if FNX_DF2
+     std::optional<fnx::df2::Bridge> df2;
++#endif
++#endif
+     std::optional<fnx::Engine> e;
+     try {
+         m.emplace(a.gguf.c_str());
++#if !FNX_QWEN4
++#if FNX_DF2
+         if (a.draft == "dflash2") {
+             df2.emplace();
+             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
+-        } else {
++        } else
++#endif
++#if FNX_NANO
++        {
++            // no draft layer to load: Nano's GGUF carries no MTP block and there are no Mtp runtime
++            // files for it (parse_args refuses every --draft but none), so mtp stays empty here and
++            // the Engine runs without one
++        }
++#else
++        {
+             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+         }
++#endif
++#endif
+         e.emplace(*m, a.max_ctx, a.batch);
++#if !FNX_QWEN4
+         if (mtp) e->mtp_attach(*mtp);
++#if FNX_DF2
+         else e->df2_attach(*df2);
++#endif
++#endif
+     } catch (const std::exception& ex) {
+         fail(ex);
+     }
+diff --git a/terminal/data/gguf_fingerprints.json b/terminal/data/gguf_fingerprints.json
+index 4be1eb3..a8fe943 100644
+--- a/terminal/data/gguf_fingerprints.json
++++ b/terminal/data/gguf_fingerprints.json
+@@ -706,5 +706,50 @@
+    "Q6_K",
+    "Q8_0"
+   ]
++ },
++ "qwen4/Qwen4-UD-IQ3_XXS": {
++  "arch": "qwen4exp",
++  "tensors": 912,
++  "bytes": 28724215296,
++  "expert_bytes": {
++   "IQ3_S": 4613734400,
++   "IQ3_XXS": 4932501504,
++   "IQ4_XS": 3422552064,
++   "Q4_K": 1660944384
++  },
++  "experts_bpw": 3.545,
++  "bpw": 4.076,
++  "files": [
++   "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
++   "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"
++  ]
++ },
++ "nemochonk/Nano-IQ2_XXS": {
++  "arch": "nemochonk",
++  "tensors": 1048,
++  "bytes": 28927266464,
++  "expert_bytes": {
++   "IQ2_XXS": 22422749184,
++   "Q2_K": 1056964608
++  },
++  "experts_bpw": 2.083,
++  "bpw": 2.431,
++  "files": [
++   "NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf"
++  ]
++ },
++ "nemochonk/Nano-MXFP4_MOE": {
++  "arch": "nemochonk",
++  "tensors": 1048,
++  "bytes": 53363281568,
++  "expert_bytes": {
++   "MXFP4": 47915728896
++  },
++  "experts_bpw": 4.25,
++  "bpw": 4.484,
++  "files": [
++   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
++   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf"
++  ]
+  }
+ }
+diff --git a/terminal/setup.py b/terminal/setup.py
+index 321fa7e..d83eec3 100644
+--- a/terminal/setup.py
++++ b/terminal/setup.py
+@@ -578,6 +578,25 @@ MODELS = {
+                   "license": "NVIDIA Open Model Agreement (Licensed by NVIDIA Corporation under the NVIDIA Open Model "
+                              "Agreement) with Qwen3.8-Flash-Next's Qwen Community License 1.0: "
+                              "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local"},
++    # Local phase-1 geometry experiment. A separate key preserves Unsloth's existing UD-IQ3_XXS row.
++    "Qwen4-UD-IQ3_XXS": {"about": "Qwen4-35B-A3B UD-IQ3_XXS (phase 1; engine compatibility unverified)",
++                         "download_gb": 28.7, "ram_gb": 28.7, "mem_total": True,
++                         "families": ("qwen4",), "experimental": True, "vision": False,
++                         "shards": 2, "quant": "UD-IQ3_XXS",
++                         "file": "Qwen4-35B-A3B-UD-IQ3_XXS-0000{i}-of-00002.gguf"},
++    # Nano phase 1: recognition only; the split engine has no nemochonk geometry yet (engine compatibility unverified).
++    "Nano-IQ2_XXS": {"about": "Mistral 5 Nano (NemoChonk) IQ2_XXS, community GGUF by AtomicChat (phase 1; engine compatibility unverified)",
++                     "download_gb": 28.9, "ram_gb": 28.9, "mem_total": True,
++                     "families": ("nemochonk",), "experimental": True, "vision": True,
++                     "shards": 1, "quant": "IQ2_XXS",
++                     "file": "NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf"},
++    # Nano phase 8: the MXFP4_MOE set; the nano engine build runs it (tiered expert offload: the
++    # hottest experts in VRAM, the rest staged from the file), verified against llama.cpp.
++    "Nano-MXFP4_MOE": {"about": "Mistral 5 Nano (NemoChonk) MXFP4_MOE, community GGUF by AtomicChat (phase 8; runs on the nano engine build with FNX_NANO_TIER_VRAM_GIB expert offload)",
++                       "download_gb": 53.4, "ram_gb": 53.4, "mem_total": True,
++                       "families": ("nemochonk",), "experimental": True, "vision": True,
++                       "shards": 2, "quant": "MXFP4_MOE",
++                       "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf"},
+ }
+ # The experimental Unsloth file's four shards at the pinned revision: name -> (bytes, sha256), checked after the
+ # download (setup trusts no other model file by name and size alone either: check_shards reads their directories).
+@@ -774,6 +793,14 @@ FAMILIES = {
+               "tag": "nvfp4-", "name": "qwen3.8-flash-next-nvfp4", "ready": True,
+               "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+               "mmproj_sha256": (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")},
++    "qwen4": {"title": "Qwen4-35B-A3B (phase 1)", "by": "Qwen; local Unsloth GGUF",
++              "about": "local geometry experiment; use --model-path (engine compatibility unverified)",
++              "hf": "", "file": "Qwen4-35B-A3B-UD-IQ3_XXS-0000{i}-of-00002.gguf", "shards": 2,
++              "tag": "qwen4-", "name": "qwen4-35b-a3b", "vision": False},
++    "nemochonk": {"title": "Mistral 5 Nano (phase 1)", "by": "Mistral AI / NVIDIA Nemotron; community GGUF (AtomicChat)",
++                  "about": "local geometry experiment; use --model-path (engine compatibility unverified)",
++                  "hf": "", "file": "NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf", "shards": 1,
++                  "tag": "nemochonk-", "name": "mistral-5-nano", "vision": True},
+ }
+ MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+ # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
+diff --git a/terminal/strata_control/custom_models.py b/terminal/strata_control/custom_models.py
+index e10212f..b0c7008 100644
+--- a/terminal/strata_control/custom_models.py
++++ b/terminal/strata_control/custom_models.py
+@@ -21,11 +21,12 @@ MAX_SLUG = 40
+ BADGE = "Custom"
+ #: setup family id -> the tag setup gives its run configs (strata-<tag><size>.json); the Flash-Next family has none
+ FAMILY_TAGS = {"qwen": "", "swift": "swift-", "coder": "coder-", "unsloth": "unsloth-", "gyro": "gyro-", "qwen36": "qwen36-",
+-               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-"}
++               "ornith": "ornith-1.5-35b-a3b-", "hy4-flash": "hy4-flash-", "inkling-2-mini": "inkling-2-mini-", "ling-3.2-air": "ling-3.2-air-",
++               "qwen4": "qwen4-", "nemochonk": "nemochonk-"}
+ #: the family a person sees (the app's and the Terminal's display groups)
+ DISPLAY_FAMILY = {"qwen": "Qwen3.8-Flash-Next", "swift": "Qwen3.8-Flash-Next", "coder": "Qwen3.8-Flash-Next", "unsloth": "Qwen3.8-Flash-Next",
+                   "gyro": "Qwen3.8-Flash-Next", "qwen36": "Qwen3.6-35B-A3B", "ornith": "Ornith-1.5-35B-A3B", "hy4-flash": "HY-4 Flash",
+-                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air"}
++                  "inkling-2-mini": "Inkling-2-Mini", "ling-3.2-air": "Ling-3.2-Air", "qwen4": "Qwen4-35B-A3B (phase 1)", "nemochonk": "Mistral 5 Nano (phase 1)"}
+ #: what a custom build may be written for: the model families the native engines run (HY-4 Flash only as .strata: its engine has no GGUF loader)
+ SUPPORTED_FAMILIES = frozenset(FAMILY_TAGS)
+ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
+diff --git a/terminal/strata_control/gguf_preflight.py b/terminal/strata_control/gguf_preflight.py
+index 956768c..d082b88 100644
+--- a/terminal/strata_control/gguf_preflight.py
++++ b/terminal/strata_control/gguf_preflight.py
+@@ -18,7 +18,9 @@ from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
+ MAX_HEADER_BYTES = 64 * 1024 * 1024
+ MAX_METADATA_KEYS = 4096
+ MAX_STRING_BYTES = 1024 * 1024
+-MAX_ARRAY_ITEMS = 500_000
++# 1,000,000: Mistral 5 Nano's tekken tokenizer carries 532,391 merges; the
++# header byte cap above still bounds the total work of one inspection.
++MAX_ARRAY_ITEMS = 1_000_000
+ MAX_TENSORS = 100_000
+ SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
+                 10: 8, 11: 8, 12: 8}
+diff --git a/terminal/strata_control/models.py b/terminal/strata_control/models.py
+index 501098c..68aa433 100644
+--- a/terminal/strata_control/models.py
++++ b/terminal/strata_control/models.py
+@@ -44,7 +44,10 @@ SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "q
+                                    # round 0214: Unsloth's v3.1 sets (revision d9620119); the v3.1 UD-IQ4_XS has its own name, its Hub file names are UD-IQ4_XS's with four shards
+                                    "unsloth/UD-IQ1_M", "unsloth/UD-Q2_0", "unsloth/UD-IQ2_XS", "unsloth/UD-Q2_K_XL", "unsloth/UD-IQ3_XXS",
+                                    "unsloth/UD-Q3_K_XL", "unsloth/UD-IQ4_XS-v31",
+-                                   "unsloth/Q8_0", "gyro/Gyro-S", "gyro/Gyro-M"})
++                                   "unsloth/Q8_0", "gyro/Gyro-S", "gyro/Gyro-M",
++                                   "qwen4/Qwen4-UD-IQ3_XXS",
++                                   # nano phase 1: Mistral 5 Nano (NemoChonk), community GGUF (AtomicChat)
++                                   "nemochonk/Nano-IQ2_XXS", "nemochonk/Nano-MXFP4_MOE"})
+ 
+ 
+ def settings_path() -> Path:
+@@ -1060,10 +1063,11 @@ def plan_import(raw_path: str) -> dict:
+             observed_experts.update(inspected["expert_tensor_types"])
+             observed_tensor_count += inspected["tensor_count_scanned"]
+             observed_payload += int(inspected.get("payload_bytes_required") or 0)
+-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
++            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", "nemochonk", *INKLING_ARCHS):
+                 issues.append(f"{item.name}: unsupported_architecture")
+     q36_candidate = None
+     inkling_candidate = None
++    nemo_candidate = None
+     total_bytes = sum(item["bytes"] for item in files)
+     model_dir = shards[0].parent
+     if metadata is not None:
+@@ -1072,6 +1076,13 @@ def plan_import(raw_path: str) -> dict:
+             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
+         elif arch in INKLING_ARCHS and not issues:
+             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
++        elif arch == "nemochonk" and not issues:
++            # nano phase 1: recognition only. The candidate is the exact fingerprint row (tensor count, payload
++            # size, expert formats); the split engine has no nemochonk geometry yet, so adoption stops at the
++            # engine checks downstream, which is where phase 2 begins.
++            nemo_candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
++            if nemo_candidate is None:
++                issues.append("unrecognized_or_unsupported_model_variant")
+         elif arch not in ("qwen4exp", "hy_v4_flash"):
+             issues.append("unsupported_or_missing_architecture")
+         if arch in INKLING_ARCHS:
+@@ -1105,7 +1116,7 @@ def plan_import(raw_path: str) -> dict:
+         messages.append(UNSUPPORTED_MODEL_TYPE)
+     elif projectors:
+         messages.extend(p["plain"] for p in projectors)
+-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
++    candidate = q36_candidate or inkling_candidate or nemo_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", "nemochonk", *INKLING_ARCHS)) else None)
+     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
+         candidate = None
+         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
