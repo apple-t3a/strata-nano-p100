@@ -22,14 +22,30 @@ off by default, and verified not to change generation output
 
 ## How to apply
 
-```sh
+Clone this repository and upstream Strata side by side, then apply the
+patch and copy the new files over the upstream tree. PowerShell (the
+measured environment is Windows):
+
+```powershell
+git clone https://github.com/apple-t3a/strata-nano-p100.git
 git clone https://github.com/Niko1221/Strata.git
 cd Strata
 git checkout 781d7d55abe30e99eb9394a8601f68536cf99f6c
-git apply strata-nano-p100.patch
-# copy the new files from engine/ over the tree (paths are repo-relative):
-cp -r engine/src/split/src/* engine/src/split/src/
-cp -r engine/src/split/tools/* engine/src/split/tools/
+git apply ..\strata-nano-p100\engine\strata-nano-p100.patch
+Copy-Item ..\strata-nano-p100\engine\src\split\src\* engine\src\split\src\
+Copy-Item ..\strata-nano-p100\engine\src\split\tools\* engine\src\split\tools\
+```
+
+The same steps in POSIX shell:
+
+```sh
+git clone https://github.com/apple-t3a/strata-nano-p100.git
+git clone https://github.com/Niko1221/Strata.git
+cd Strata
+git checkout 781d7d55abe30e99eb9394a8601f68536cf99f6c
+git apply ../strata-nano-p100/engine/strata-nano-p100.patch
+cp ../strata-nano-p100/engine/src/split/src/* engine/src/split/src/
+cp ../strata-nano-p100/engine/src/split/tools/* engine/src/split/tools/
 ```
 
 ## Contents

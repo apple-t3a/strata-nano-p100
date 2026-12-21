@@ -1,8 +1,10 @@
 # Reproducing the P100 result — setup record
 
-> Status: the engine fork is not published yet, so this is the exact setup
-> record behind the headline numbers, not a turnkey installer. When the fork
-> goes up, the build/run commands slot into the marked places.
+> Status: the engine changes are published in [engine/](engine/) as a patch
+> against upstream Strata plus the new source files (see
+> [engine/README.md](engine/README.md) for how to apply them). This page is
+> the exact setup record behind the headline numbers, not a turnkey
+> installer; the exact build/run command lines are not recorded here yet.
 
 ## Hardware (as measured)
 
@@ -27,7 +29,6 @@ refers to after any slot change — `nvidia-smi` order and CUDA order differ.
 - Missing instructions and their replacements: `__dp4a` (sm_61+) → software
   substitute, WMMA (sm_70+) → SIMT path, `__match_any_sync` → ballot-based
   substitute.
-- `<!-- TODO(fork): exact build command -->`
 
 ## Model and tiering settings
 
@@ -53,7 +54,6 @@ FNX_NANO_CPU_STEAL=1
 FNX_NANO_ROUTER_F16=1
 ```
 
-`<!-- TODO(fork): RAM-tier size variable and run command -->`
 
 ## Benchmark protocol (so numbers are comparable)
 

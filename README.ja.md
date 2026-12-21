@@ -5,8 +5,8 @@ Mistral の 95B MoE **NemoChonk-Nano-95B-A7B** を、公式 Strata がこのモ�
 **72.7 tokens/s**（decode、参照実装との照合付き）まで持っていった記録です。
 
 このリポジトリには、実測結果・再現用の設定記録・Pascal 最適化プレイブックを
-まとめています。エンジン本体は [Strata](https://github.com/Niko1221/Strata)
-（MIT、Niko Veit 氏）の作業コピー改変版で、フォークは別途公開予定です。
+まとめています。エンジンの変更分は [engine/](engine/) にあります。[Strata](https://github.com/Niko1221/Strata)
+（MIT、Niko Veit 氏）へのパッチと、Nano／sm_60 用の新規ソース一式です。
 モデルの重みは配布していません。
 
 ## 実測値（P100 1枚、PCIe Gen3 x16）
@@ -49,6 +49,10 @@ GPU 2枚分割も実測して不採用にしました（19〜21 tok/s、カー�
 再利用できる教訓は [P100-PLAYBOOK.md](P100-PLAYBOOK.md) に集約しています。
 設計前のリンク幅実測、sm_60 のカーネル作法、階層オフロード設計、CPU ミス実行、
 活性化スパース性、そして測定・照合の規律です。
+
+## エンジン本体
+
+コードは [engine/](engine/) にあります。本家 Strata（ベースコミット `781d7d5`）へのパッチと、Nano／sm_60 用の新規ソースファイルです。適用手順は [engine/README.md](engine/README.md) を見てください。
 
 ## 留保
 

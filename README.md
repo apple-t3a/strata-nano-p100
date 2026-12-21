@@ -2,7 +2,7 @@
 
 Running Mistral's 95B MoE **NemoChonk-Nano-95B-A7B** on a single **Tesla P100 16 GB (Pascal, sm_60)** — a card the official Strata release explicitly lists as *not supported* for this model — at **72.7 tokens/s** decode, with output verified against a reference implementation.
 
-This repository collects the measured results, the reproduction setup, and the Pascal optimization playbook behind the work. The engine itself is a modified working copy of [Strata](https://github.com/Niko1221/Strata) (MIT, by Niko Veit); the engine fork will be published separately. No model weights are distributed here.
+This repository collects the measured results, the reproduction setup, and the Pascal optimization playbook behind the work. The engine changes are in [engine/](engine/): a patch against [Strata](https://github.com/Niko1221/Strata) (MIT, by Niko Veit) plus the new Nano/sm_60 source files. No model weights are distributed here.
 
 ## Headline results (single P100, PCIe Gen3 x16)
 
