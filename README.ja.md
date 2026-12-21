@@ -22,6 +22,10 @@ Mistral の 95B MoE **NemoChonk-Nano-95B-A7B** を、公式 Strata がこのモ�
 - 正しさ：llama.cpp 参照に対して prefill／decode 両経路で top-1 一致 32/32、
   KL 平均 ≈ 1.7e-03。採用した最適化は、特記なき限りビット同一です。
 - フェーズごとの全記録：[RESULTS-phase15.md](RESULTS-phase15.md)
+- prefill（フェーズ17）：512 トークンで 129 tok/s、**8,192 で 413 tok/s**、
+  **16,368 で 446 tok/s**。詳細は [RESULTS-phase17.md](RESULTS-phase17.md)。
+  下のエンジンパッチはまだフェーズ15時点の姿なので、prefill の数字は
+  まだ再現できません。
 - 再現用の設定記録：[REPRODUCING.md](REPRODUCING.md)
 - 失敗・不採用の記録：[FAILURES.md](FAILURES.md)
 
@@ -56,8 +60,9 @@ GPU 2枚分割も実測して不採用にしました（19〜21 tok/s、カー�
 
 ## 留保
 
-- decode のみ実測済みです。長文 prefill は未測定（32 トークンプロンプトの数字は
-  固定費支配で、prefill 速度ではありません）。
+- 公開中のエンジンパッチはフェーズ15（decode）時点の姿です。フェーズ17の
+  prefill 実測は [RESULTS-phase17.md](RESULTS-phase17.md) に記録し、パッチの
+  更新は準備中です。
 - 文脈上限はこのビルドで 16,384 トークン。KV 2K 超の疎 Attention 経路は
   実装済みですが数値未検証です。
 - 投機的デコード（公式 DMTP-5 drafter）は検討中で、未実装です。

@@ -16,6 +16,10 @@ This repository collects the measured results, the reproduction setup, and the P
 - Model: MXFP4 weights (the format the experts ship in), served from SSD.
 - Correctness: top-1 agreement 32/32 against the llama.cpp reference on both prefill and decode paths; mean KL ≈ 1.7e-03. Optimizations marked "adopted" in the log are bit-identical unless stated otherwise.
 - Full per-phase log: [RESULTS-phase15.md](RESULTS-phase15.md)
+- Prefill (Phase 17): 129 tok/s at 512 prompt tokens, **413 tok/s at 8,192**,
+  **446 tok/s at 16,368** — see [RESULTS-phase17.md](RESULTS-phase17.md).
+  The engine patch below is still the Phase 15 state, so it does not yet
+  reproduce the prefill numbers.
 
 ## Environment
 
@@ -42,7 +46,7 @@ The code is in [engine/](engine/): a patch against upstream Strata (base commit 
 
 ## Notes and limits
 
-- Decode only so far: long-prompt prefill has not been benchmarked yet (the 32-token-prompt figures above are fixed-cost dominated).
+- The published engine patch is the Phase 15 (decode) state; Phase 17 prefill results are recorded in [RESULTS-phase17.md](RESULTS-phase17.md) and a refreshed patch is pending.
 - Context is capped at 16,384 tokens in this build; the sparse-attention path beyond 2K KV is implemented but not yet numerically verified.
 - Speculative decoding (the official DMTP-5 drafter) is under study, not implemented.
 
