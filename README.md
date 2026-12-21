@@ -34,6 +34,8 @@ The starting point was a correct-but-slow all-resident build at 2.4 tok/s. The g
 
 The reusable lessons are distilled in [P100-PLAYBOOK.md](P100-PLAYBOOK.md): link-width measurement before design, sm_60 kernel rules, tiered offload design, CPU-miss execution, activation sparsity, and the measurement/verification discipline used throughout.
 
+More: [REPRODUCING.md](REPRODUCING.md) (setup and benchmark procedure), [FAILURES.md](FAILURES.md) (approaches that were measured and rejected), [README.ja.md](README.ja.md) (Japanese).
+
 ## Notes and limits
 
 - Decode only so far: long-prompt prefill has not been benchmarked yet (the 32-token-prompt figures above are fixed-cost dominated).
